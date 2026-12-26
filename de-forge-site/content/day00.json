@@ -1,0 +1,116 @@
+{
+ "id": "d00",
+ "title": "Workshop setup",
+ "intro": "Thirty minutes to get every tool working. After this page, everything happens inside DE Forge.",
+ "sections": [
+  {
+   "id": "setup",
+   "title": "Connect your tools",
+   "tasks": [
+    {
+     "id": "d00-a01",
+     "type": "action",
+     "action": "bridge",
+     "title": "Start the bridge",
+     "minutes": 8,
+     "ticket": "Python tasks run inside your browser. SQL tasks are different: they run on the **real SQL Server on your computer**, so you see real results and real error messages.\n\nA small helper program, the bridge, carries your SQL from this page to your SQL Server and brings the result back.\n\nFollow the three steps on the right, then press **Check the bridge**."
+    },
+    {
+     "id": "d00-a02",
+     "type": "action",
+     "action": "seed",
+     "title": "Build the practice database",
+     "minutes": 5,
+     "ticket": "Every SQL task uses the same database: **DEForge**. It models Lochin Group, a fictional Uzbek super-app with a marketplace, a payments wallet and an HR system.\n\n- 13 tables, about 48,000 rows\n- realistic mess included: missing e-mails, cancelled orders without payments, wallets whose balance does not add up\n\nPress the button on the right. You can rebuild the database at any time from System check; your solutions are never stored inside it."
+    },
+    {
+     "id": "d00-a03",
+     "type": "action",
+     "action": "github",
+     "title": "Connect GitHub",
+     "minutes": 5,
+     "optional": true,
+     "ticket": "Optional, but worth two minutes.\n\nOnce GitHub is connected, every solution that passes its check is committed to a repository in **your** account, one commit per task, with a README that tracks your progress. It is honest proof of daily work: only code you wrote and that passed lands there."
+    }
+   ]
+  },
+  {
+   "id": "try",
+   "title": "Try the workbench",
+   "tasks": [
+    {
+     "id": "d00-p01",
+     "type": "python",
+     "title": "Your first Python check",
+     "topic": "functions and f-strings",
+     "minutes": 4,
+     "level": 1,
+     "brief": "Return a greeting for a name, used to confirm the Python runner works.",
+     "ticket": "Write a function `greet(name)` that returns the text `Hello, <name>!`.\n\n```\ngreet(\"Lochin\")   ->  \"Hello, Lochin!\"\n```\n\n**Run** (Ctrl+Enter) executes your code and shows anything you `print`. **Check** (Ctrl+Shift+Enter) runs the tests. A task is solved when every test passes.",
+     "starter": "def greet(name):\n    # return the greeting, do not print it\n    pass",
+     "hints": [
+      "An f-string does it in one line: `f\"Hello, {name}!\"`."
+     ],
+     "tests": [
+      {
+       "name": "greets Lochin",
+       "code": "expect(greet('Lochin'), 'Hello, Lochin!', \"greet('Lochin')\")"
+      },
+      {
+       "name": "greets any name",
+       "code": "expect(greet('Data Engineer'), 'Hello, Data Engineer!', \"greet('Data Engineer')\")"
+      },
+      {
+       "name": "returns text instead of printing",
+       "code": "expect_true(isinstance(greet('x'), str), 'greet() must return a string; it returned ' + repr(greet('x')))"
+      }
+     ],
+     "solution": "def greet(name):\n    return f\"Hello, {name}!\"",
+     "explain": "A function hands its result back with `return`. Printing shows text on the screen but gives the caller nothing, which is why the tests look at the returned value."
+    },
+    {
+     "id": "d00-s01",
+     "type": "sql",
+     "title": "Your first query",
+     "topic": "COUNT and column aliases",
+     "minutes": 4,
+     "level": 1,
+     "brief": "Count the customers in the practice database.",
+     "ticket": "How many customers does Lochin have?\n\nReturn **one row with one column named `customers`**.\n\n**Run** shows your result. **Check** compares it with the reference result on your own server: same columns, same names, same values.",
+     "starter": "-- Count the rows of core.customers",
+     "hints": [
+      "`COUNT(*)` counts rows.",
+      "Name the column with `AS customers`. An unnamed column does not pass the check."
+     ],
+     "solution": "SELECT COUNT(*) AS customers\nFROM core.customers;",
+     "explain": "Column names are part of the answer. In real work a report or a pipeline downstream reads columns by name, so `AS` is not decoration.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result"
+     }
+    },
+    {
+     "id": "d00-s02",
+     "type": "sql",
+     "title": "Meet the regions",
+     "topic": "ORDER BY",
+     "minutes": 4,
+     "level": 1,
+     "brief": "List all regions in id order.",
+     "ticket": "List every region: `region_id`, `region_name`, `macro_zone`, sorted by `region_id`.\n\nWhen a ticket asks for a sort order, the check compares row order too. Open **Tables** above the editor any time to see what the database contains.",
+     "starter": "-- All rows of core.regions, in order",
+     "hints": [
+      "Without `ORDER BY`, SQL Server is free to return rows in any order."
+     ],
+     "solution": "SELECT region_id, region_name, macro_zone\nFROM core.regions\nORDER BY region_id;",
+     "explain": "A table has no built-in order. If the order matters to whoever reads the result, `ORDER BY` is the only guarantee.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    }
+   ]
+  }
+ ]
+}
