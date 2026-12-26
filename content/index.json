@@ -1,0 +1,224 @@
+{
+ "version": 1,
+ "days": [
+  {
+   "n": 0,
+   "id": "d00",
+   "slug": "workshop-setup",
+   "title": "Workshop setup",
+   "ready": true,
+   "summary": "Check Python, connect SQL Server, build the practice database and connect GitHub.",
+   "file": "day00.json"
+  },
+  {
+   "n": 1,
+   "id": "d01",
+   "slug": "select-and-python-core",
+   "title": "Filtering rows and core Python",
+   "sql": "SELECT, WHERE, ORDER BY, TOP, NULL, CASE",
+   "py": "strings, lists, loops, functions",
+   "ready": true,
+   "file": "day01.json"
+  },
+  {
+   "n": 2,
+   "id": "d02",
+   "slug": "aggregation-and-collections",
+   "title": "Aggregation and collections",
+   "sql": "GROUP BY, HAVING, conditional sums, first joins",
+   "py": "dicts, sets, comprehensions, sorting",
+   "ready": true,
+   "file": "day02.json"
+  },
+  {
+   "n": 3,
+   "id": "d03",
+   "slug": "joins-and-text-parsing",
+   "title": "Joins in depth and text parsing",
+   "sql": "LEFT, FULL and self joins, anti joins, fan-out traps",
+   "py": "string parsing, regular expressions, datetime",
+   "ready": false,
+   "file": "day03.json"
+  },
+  {
+   "n": 4,
+   "id": "d04",
+   "slug": "subqueries-ctes-functions",
+   "title": "Subqueries, CTEs and solid functions",
+   "sql": "subqueries, EXISTS, CTEs, set operators",
+   "py": "arguments, scope, closures, exceptions",
+   "ready": false,
+   "file": "day04.json"
+  },
+  {
+   "n": 5,
+   "id": "d05",
+   "slug": "window-functions-1-and-files",
+   "title": "Window functions I and files",
+   "sql": "ROW_NUMBER, RANK, top N per group, deduplication",
+   "py": "CSV, JSON, pathlib, context managers",
+   "ready": false,
+   "file": "day05.json"
+  },
+  {
+   "n": 6,
+   "id": "d06",
+   "slug": "window-functions-2-and-toolbox",
+   "title": "Window functions II and the collections toolbox",
+   "sql": "LAG, LEAD, running totals, frames, NTILE",
+   "py": "Counter, defaultdict, itertools, generators",
+   "ready": false,
+   "file": "day06.json"
+  },
+  {
+   "n": 7,
+   "id": "d07",
+   "slug": "dates-strings-and-classes",
+   "title": "Dates, strings and classes",
+   "sql": "date math, calendars, STRING_AGG, safe conversion",
+   "py": "classes, dataclasses, special methods",
+   "ready": false,
+   "file": "day07.json"
+  },
+  {
+   "n": 8,
+   "id": "d08",
+   "slug": "changing-data-and-algorithms",
+   "title": "Changing data and algorithm patterns",
+   "sql": "INSERT, UPDATE, DELETE, MERGE, OUTPUT, temp tables",
+   "py": "hash maps, two pointers, sliding window",
+   "ready": false,
+   "file": "day08.json"
+  },
+  {
+   "n": 9,
+   "id": "d09",
+   "slug": "analytical-patterns-and-pandas-1",
+   "title": "Analytical patterns and pandas I",
+   "sql": "gaps and islands, cohorts, funnels, pivots, recursive CTEs",
+   "py": "DataFrames, filtering, groupby, merge",
+   "ready": false,
+   "file": "day09.json"
+  },
+  {
+   "n": 10,
+   "id": "d10",
+   "slug": "programmable-sql-and-pandas-2",
+   "title": "Programmable SQL and pandas II",
+   "sql": "views, procedures, functions, TRY...CATCH, dynamic SQL",
+   "py": "cleaning, dtypes, pivot, vectorised thinking",
+   "ready": false,
+   "file": "day10.json"
+  },
+  {
+   "n": 11,
+   "id": "d11",
+   "slug": "data-quality-and-etl",
+   "title": "Data quality and ETL",
+   "sql": "staging, deduplication, incremental upserts, reconciliation",
+   "py": "extract, transform, validate, load with pyodbc",
+   "ready": false,
+   "file": "day11.json"
+  },
+  {
+   "n": 12,
+   "id": "d12",
+   "slug": "indexes-and-code-quality",
+   "title": "Indexes and code quality",
+   "sql": "clustered and nonclustered indexes, SARGability, reading plans",
+   "py": "pytest, type hints, decorators, logging",
+   "ready": false,
+   "file": "day12.json"
+  },
+  {
+   "n": 13,
+   "id": "d13",
+   "slug": "transactions-and-classics",
+   "title": "Transactions and interview classics",
+   "sql": "ACID, isolation basics, classic interview queries",
+   "py": "iterators, memory-friendly processing, interview classics",
+   "ready": false,
+   "file": "day13.json"
+  },
+  {
+   "n": 14,
+   "id": "d14",
+   "slug": "junior-final",
+   "title": "Junior final",
+   "sql": "timed mock interview",
+   "py": "timed mock interview and a small end-to-end pipeline",
+   "ready": false,
+   "file": "day14.json"
+  },
+  {
+   "n": 15,
+   "id": "d15",
+   "slug": "advanced-querying",
+   "title": "Advanced querying",
+   "sql": "APPLY, GROUPING SETS, advanced windows, JSON",
+   "py": "generators at scale, functools",
+   "ready": false,
+   "file": "day15.json"
+  },
+  {
+   "n": 16,
+   "id": "d16",
+   "slug": "performance-tuning",
+   "title": "Performance tuning",
+   "sql": "execution plans, covering and filtered indexes, parameter sniffing",
+   "py": "profiling and faster pandas",
+   "ready": false,
+   "file": "day16.json"
+  },
+  {
+   "n": 17,
+   "id": "d17",
+   "slug": "concurrency",
+   "title": "Concurrency",
+   "sql": "isolation levels, locking, deadlocks, idempotent writes",
+   "py": "threads, processes, asyncio for I/O",
+   "ready": false,
+   "file": "day17.json"
+  },
+  {
+   "n": 18,
+   "id": "d18",
+   "slug": "warehouse-modelling",
+   "title": "Warehouse modelling",
+   "sql": "star schemas, SCD type 1 and 2, date dimensions, incremental facts",
+   "py": "dimension and fact loaders",
+   "ready": false,
+   "file": "day18.json"
+  },
+  {
+   "n": 19,
+   "id": "d19",
+   "slug": "production-python",
+   "title": "Production Python",
+   "sql": "partitioning ideas, columnstore, maintenance",
+   "py": "API ingestion, pagination, retries, validation",
+   "ready": false,
+   "file": "day19.json"
+  },
+  {
+   "n": 20,
+   "id": "d20",
+   "slug": "pipeline-project",
+   "title": "Pipeline project",
+   "sql": "watermarks, audit tables, PostgreSQL differences",
+   "py": "an incremental pipeline with tests, thinking in DAGs",
+   "ready": false,
+   "file": "day20.json"
+  },
+  {
+   "n": 21,
+   "id": "d21",
+   "slug": "middle-final",
+   "title": "Middle final",
+   "sql": "hard timed queries, warehouse design interview",
+   "py": "timed problems and the question bank",
+   "ready": false,
+   "file": "day21.json"
+  }
+ ]
+}

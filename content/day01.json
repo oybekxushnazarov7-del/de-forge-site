@@ -1,0 +1,847 @@
+{
+ "id": "d01",
+ "title": "Filtering rows and core Python",
+ "intro": "Today is about getting your hands moving again: pulling exactly the rows you want out of one table, and the Python you use every single day.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: one table, exactly the right rows",
+   "cheat": "```\nSELECT TOP (10) col, price * 2 AS doubled\nFROM   schema.table\nWHERE  a = 1 AND (b = 'x' OR c IN ('y', 'z'))\nORDER  BY col DESC, other_col;\n```\n\n- **Order of execution:** FROM, WHERE, SELECT, ORDER BY, TOP. That is why an alias from SELECT works in ORDER BY but not in WHERE.\n- **NULL** is \"unknown\": test it with `IS NULL` / `IS NOT NULL`, never with `=`. Replace it with `ISNULL(x, 'n/a')` or `COALESCE(a, b, c)`.\n- **Text:** `LIKE 'Kar%'` (starts with), `'%ova'` (ends with), `'_a%'` (second letter a). `'It''s'` escapes a quote.\n- **Ranges:** `BETWEEN a AND b` includes both ends. For date-times use a half-open range: `d >= '20251101' AND d < '20251201'`.\n- **Date literals:** `'YYYYMMDD'` is read the same way on every server.\n- **CASE:** `CASE WHEN cond THEN x WHEN cond2 THEN y ELSE z END`\n- **Paging:** `ORDER BY x OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`\n- **Handy functions:** `LEN`, `UPPER`, `LOWER`, `LEFT`, `RIGHT`, `SUBSTRING(s, start, n)`, `CHARINDEX(what, s)`, `ROUND(x, 1)`, `DATEDIFF(day, a, b)`, `DATEADD(day, 7, d)`",
+   "tasks": [
+    {
+     "id": "d01-s01",
+     "type": "sql",
+     "title": "Active customers in Samarkand",
+     "topic": "WHERE with AND, ORDER BY",
+     "brief": "Call list of active customers in the Samarkand region.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Dilnoza from Support is calling customers in Samarkand this week.\n\nReturn every **active** customer whose region is Samarkand (`region_id = 6`):\n\n- `customer_id`, `first_name`, `last_name`, `phone`\n- sorted by `last_name`, then `first_name`, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Two conditions joined with `AND`.",
+      "`ORDER BY` accepts several columns, separated by commas."
+     ],
+     "solution": "SELECT customer_id, first_name, last_name, phone\nFROM core.customers\nWHERE region_id = 6\n  AND is_active = 1\nORDER BY last_name, first_name, customer_id;",
+     "explain": "`is_active` is a BIT column, so you compare it with 1 or 0. The last sort key, `customer_id`, makes the order fully defined: two people can share a first and last name, and without a tie-breaker SQL Server may return them in either order.",
+     "pg": "`is_active` would be a `boolean`, so you write `WHERE is_active` or `is_active = true`. Everything else is the same.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s02",
+     "type": "sql",
+     "title": "The ten priciest products",
+     "topic": "TOP with ORDER BY",
+     "brief": "Ten most expensive active products.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "The storefront team wants a \"premium picks\" shelf.\n\nReturn the **10 most expensive active products**:\n\n- `product_id`, `product_name`, `price`\n- most expensive first; if prices are equal, lower `product_id` first",
+     "starter": "-- Your query",
+     "hints": [
+      "`TOP (10)` goes right after `SELECT`.",
+      "`DESC` applies only to the column it follows."
+     ],
+     "solution": "SELECT TOP (10) product_id, product_name, price\nFROM market.products\nWHERE is_active = 1\nORDER BY price DESC, product_id;",
+     "explain": "`TOP` is applied last, after `ORDER BY`, so it keeps the first ten rows of the sorted result. `TOP` without `ORDER BY` returns ten arbitrary rows, which is a classic bug in reports.",
+     "pg": "There is no `TOP`. Put `LIMIT 10` at the very end instead: `... ORDER BY price DESC, product_id LIMIT 10`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s03",
+     "type": "sql",
+     "title": "Black Friday week",
+     "topic": "half-open date ranges",
+     "brief": "Orders placed during Black Friday week 2025.",
+     "minutes": 7,
+     "level": 1,
+     "drill": true,
+     "ticket": "Finance is auditing Black Friday week.\n\nReturn all orders placed from **24 November 2025 up to and including 30 November 2025**:\n\n- `order_id`, `customer_id`, `order_date`, `status`\n- sorted by `order_date`, then `order_id`\n\n`order_date` holds a date **and a time**. An order placed on 30 November at 23:40 belongs in the result.",
+     "starter": "-- Your query",
+     "hints": [
+      "What time does the literal `'20251130'` stand for?",
+      "Use `>=` for the first day and `<` for the day after the last one."
+     ],
+     "solution": "SELECT order_id, customer_id, order_date, status\nFROM market.orders\nWHERE order_date >= '20251124'\n  AND order_date <  '20251201'\nORDER BY order_date, order_id;",
+     "explain": "`BETWEEN '20251124' AND '20251130'` stops at 30 November 00:00:00 and silently drops almost the whole last day. A half-open range (`>=` first day, `<` the day after the last) is correct for every date and time type, and it lets SQL Server use an index on the column.",
+     "pg": "Same idea, with ISO literals: `order_date >= '2025-11-24' AND order_date < '2025-12-01'`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s04",
+     "type": "sql",
+     "title": "Customers we cannot e-mail",
+     "topic": "IS NULL",
+     "brief": "Active customers without an e-mail address.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "Marketing can reach these people only by phone.\n\nReturn the **active** customers who have **no e-mail address**:\n\n- `customer_id`, `first_name`, `last_name`, `phone`, `signup_date`\n- newest sign-ups first, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "A missing e-mail is stored as NULL, not as an empty string.",
+      "`= NULL` does not do what it looks like. Use `IS NULL`."
+     ],
+     "solution": "SELECT customer_id, first_name, last_name, phone, signup_date\nFROM core.customers\nWHERE email IS NULL\n  AND is_active = 1\nORDER BY signup_date DESC, customer_id;",
+     "explain": "`email = NULL` is never true, because NULL means \"unknown\" and comparing anything with unknown gives unknown. `IS NULL` is the only test that works. The query with `= NULL` runs without an error and returns zero rows, which makes this mistake easy to miss.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s05",
+     "type": "sql",
+     "title": "Mid-range audio",
+     "topic": "BETWEEN and several conditions",
+     "brief": "In-stock audio products in a price band.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "A buyer is building a \"sound under 1.5 million\" campaign.\n\nFrom the Audio category (`category_id = 10`) return products that are **active**, **in stock**, and priced **from 300,000 to 1,500,000 UZS inclusive**:\n\n- `product_id`, `product_name`, `price`, `stock_qty`\n- cheapest first, then `product_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "`BETWEEN low AND high` includes both `low` and `high`.",
+      "In stock means `stock_qty > 0`."
+     ],
+     "solution": "SELECT product_id, product_name, price, stock_qty\nFROM market.products\nWHERE category_id = 10\n  AND is_active = 1\n  AND stock_qty > 0\n  AND price BETWEEN 300000 AND 1500000\nORDER BY price, product_id;",
+     "explain": "`BETWEEN` includes both ends, which is what you want for a price band on plain numbers. It is the date-time case from the Black Friday task where the inclusive upper end bites.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s06",
+     "type": "sql",
+     "title": "A mailing list with a trap",
+     "topic": "AND, OR and parentheses; LIKE; IN",
+     "brief": "Customers by surname prefix and sign-up channel.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "The partnerships team wants customers who\n\n- have a last name starting with **Yus** or **Tur** (so Yusupov, Yusupova, Tursunov, Tursunova), **and**\n- signed up through the **referral** or **partner** channel.\n\nReturn `customer_id`, `first_name`, `last_name`, sorted by `customer_id`.\n\nThe expected result has a few dozen rows. If you get about eighty, look at how `AND` and `OR` combine.",
+     "starter": "-- Your query",
+     "hints": [
+      "`LIKE 'Yus%'` matches text that starts with Yus.",
+      "`signup_channel IN ('referral', 'partner')` is shorter than two comparisons with OR.",
+      "Put parentheses around the two LIKE conditions."
+     ],
+     "solution": "SELECT customer_id, first_name, last_name\nFROM core.customers\nWHERE (last_name LIKE 'Yus%' OR last_name LIKE 'Tur%')\n  AND signup_channel IN ('referral', 'partner')\nORDER BY customer_id;",
+     "explain": "`AND` binds tighter than `OR`. Without parentheses the filter reads as: last name starts with Yus, **or** (starts with Tur and channel matches), so every Yus customer slips through whatever their channel. Whenever a WHERE mixes `AND` and `OR`, write the parentheses.",
+     "pg": "The logic is identical. One difference to remember: `LIKE` is case-sensitive in PostgreSQL (`ILIKE` ignores case), while SQL Server follows the column collation, which is usually case-insensitive.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s07",
+     "type": "sql",
+     "title": "Label the June orders",
+     "topic": "CASE expressions",
+     "brief": "Group order statuses into open, done and lost.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "The operations dashboard shows three buckets instead of five statuses.\n\nFor every order placed in **June 2026** return:\n\n- `order_id`, `status`\n- `status_group`: `open` for processing and shipped, `done` for delivered, `lost` for cancelled and returned\n\nSorted by `order_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "`CASE WHEN ... THEN ... WHEN ... THEN ... ELSE ... END AS status_group`",
+      "June 2026 is another half-open date range."
+     ],
+     "solution": "SELECT order_id,\n       status,\n       CASE\n           WHEN status IN ('processing', 'shipped') THEN 'open'\n           WHEN status = 'delivered' THEN 'done'\n           ELSE 'lost'\n       END AS status_group\nFROM market.orders\nWHERE order_date >= '20260601'\n  AND order_date <  '20260701'\nORDER BY order_id;",
+     "explain": "`CASE` checks its branches from top to bottom and returns the first match. Without an `ELSE`, anything unmatched becomes NULL, so decide on purpose what the fallback is.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s08",
+     "type": "sql",
+     "title": "Readable gaps",
+     "topic": "ISNULL, string concatenation, simple CASE",
+     "brief": "Customer list with NULLs replaced by readable text.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "A regional manager in Karakalpakstan (`region_id = 14`) wants a printable customer list with no empty cells.\n\nReturn, sorted by `customer_id`:\n\n- `customer_id`\n- `full_name`: first name, a space, last name\n- `email_or_note`: the e-mail, or the text `no e-mail` when it is missing\n- `gender_label`: `male` for M, `female` for F, `unknown` when the gender is missing",
+     "starter": "-- Your query",
+     "hints": [
+      "`first_name + ' ' + last_name` concatenates text.",
+      "`ISNULL(email, 'no e-mail')` replaces NULL.",
+      "A NULL gender matches neither 'M' nor 'F', so it falls into `ELSE`."
+     ],
+     "solution": "SELECT customer_id,\n       first_name + ' ' + last_name AS full_name,\n       ISNULL(email, 'no e-mail') AS email_or_note,\n       CASE gender WHEN 'M' THEN 'male' WHEN 'F' THEN 'female' ELSE 'unknown' END AS gender_label\nFROM core.customers\nWHERE region_id = 14\nORDER BY customer_id;",
+     "explain": "In T-SQL `+` glues strings, and `NULL + 'text'` is NULL, so one missing part wipes out the whole value. `CONCAT(a, ' ', b)` treats NULL as empty text instead. `ISNULL(x, y)` takes exactly two arguments; `COALESCE(a, b, c)` is the standard form and takes any number.",
+     "pg": "Strings are joined with `||`, and `ISNULL` does not exist: `first_name || ' ' || last_name`, `COALESCE(email, 'no e-mail')`. `COALESCE` and `CONCAT` work in both databases.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s09",
+     "type": "sql",
+     "title": "Which promo codes exist",
+     "topic": "DISTINCT",
+     "brief": "Distinct promo codes ever used.",
+     "minutes": 4,
+     "level": 1,
+     "ticket": "Nobody remembers which promo codes were ever issued.\n\nReturn the list of distinct promo codes found in orders: one column, `promo_code`, no NULL, sorted alphabetically.",
+     "starter": "-- Your query",
+     "hints": [
+      "`SELECT DISTINCT col` keeps one row per different value."
+     ],
+     "solution": "SELECT DISTINCT promo_code\nFROM market.orders\nWHERE promo_code IS NOT NULL\nORDER BY promo_code;",
+     "explain": "`DISTINCT` removes duplicate **rows**, looking at all selected columns together. NULL counts as a value for DISTINCT, so it would appear once if you did not filter it out.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s10",
+     "type": "sql",
+     "title": "Page three of the catalogue",
+     "topic": "OFFSET ... FETCH",
+     "brief": "Third page of the newest-first product catalogue.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "The mobile app shows the catalogue 20 products per page, newest first.\n\nReturn **page 3** (rows 41 to 60) of the **active** products:\n\n- `product_id`, `product_name`, `created_at`\n- ordered by `created_at` descending, then `product_id` descending",
+     "starter": "-- Your query",
+     "hints": [
+      "Page 3 of 20 means: skip 40, take 20.",
+      "`ORDER BY ... OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`"
+     ],
+     "solution": "SELECT product_id, product_name, created_at\nFROM market.products\nWHERE is_active = 1\nORDER BY created_at DESC, product_id DESC\nOFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY;",
+     "explain": "Page n with page size s skips `(n - 1) * s` rows. `OFFSET ... FETCH` is part of `ORDER BY` and cannot be used without it. Paging also needs a fully defined order: if two rows tie, they can swap between page requests and a product shows up twice or never.",
+     "pg": "The same `OFFSET ... FETCH` syntax is valid. Most PostgreSQL code uses the shorter `LIMIT 20 OFFSET 40`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s11",
+     "type": "sql",
+     "title": "Margin leaders",
+     "topic": "expressions, ROUND, NULL in arithmetic",
+     "brief": "Fifteen active products with the highest margin percentage.",
+     "minutes": 10,
+     "level": 2,
+     "drill": true,
+     "ticket": "The CFO asks which products earn the most per sale.\n\nFor **active products with a known cost** compute:\n\n- `margin` = price minus cost\n- `margin_pct` = margin as a percentage of price, **rounded to 1 decimal**\n\nReturn the **15 products with the highest `margin_pct`**: `product_id`, `product_name`, `price`, `cost`, `margin`, `margin_pct`.\n\nSort by the rounded `margin_pct`, highest first, then by `product_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Any number minus NULL is NULL. Filter those rows out with `cost IS NOT NULL`.",
+      "`ROUND(value, 1)` keeps one decimal.",
+      "You can sort by the alias: `ORDER BY margin_pct DESC, product_id`."
+     ],
+     "solution": "SELECT TOP (15)\n       product_id,\n       product_name,\n       price,\n       cost,\n       price - cost AS margin,\n       ROUND((price - cost) * 100.0 / price, 1) AS margin_pct\nFROM market.products\nWHERE is_active = 1\n  AND cost IS NOT NULL\nORDER BY margin_pct DESC, product_id;",
+     "explain": "Arithmetic with NULL gives NULL, so products without a cost would get a NULL margin; the ticket excludes them. `ORDER BY` runs after `SELECT`, which is why it can use the alias `margin_pct`, while `WHERE margin_pct > 40` would fail. Multiplying by `100.0` before dividing is a habit worth keeping: with two integers, `/` would cut off the decimals.",
+     "pg": "Same query with `LIMIT 15` at the end instead of `TOP (15)`. Division of two integers also truncates in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s12",
+     "type": "sql",
+     "title": "Slow deliveries in March",
+     "topic": "DATEDIFF",
+     "brief": "Delivered March 2026 orders that took more than five days.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Logistics promises delivery within 5 days.\n\nFor **delivered** orders placed in **March 2026**, compute `days_to_deliver` as the number of days between `order_date` and `delivered_at`, and return the orders where it is **more than 5**:\n\n- `order_id`, `order_date`, `delivered_at`, `days_to_deliver`\n- slowest first, then `order_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "`DATEDIFF(day, start, end)`",
+      "WHERE cannot see the alias, so repeat the expression."
+     ],
+     "solution": "SELECT order_id,\n       order_date,\n       delivered_at,\n       DATEDIFF(day, order_date, delivered_at) AS days_to_deliver\nFROM market.orders\nWHERE status = 'delivered'\n  AND order_date >= '20260301'\n  AND order_date <  '20260401'\n  AND DATEDIFF(day, order_date, delivered_at) > 5\nORDER BY days_to_deliver DESC, order_id;",
+     "explain": "`DATEDIFF(day, a, b)` counts how many midnights lie between the two values, not 24-hour periods: 23:50 to 00:10 the next day is 1 day. The alias cannot be used in `WHERE` (WHERE runs before SELECT), so the expression is repeated there.",
+     "pg": "There is no `DATEDIFF`. Subtracting two timestamps gives an interval, and `delivered_at::date - order_date::date` gives whole days with the same midnight-counting meaning.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-s13",
+     "type": "sql",
+     "title": "Lowest salaries, ties included",
+     "topic": "TOP ... WITH TIES",
+     "brief": "Five lowest-paid current employees, keeping ties.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "HR reviews the lowest salaries each quarter, and nobody on the same salary may be left out.\n\nReturn the **5 lowest-paid current employees** (`termination_date` is empty) **plus everyone tied with the fifth**:\n\n- `employee_id`, `full_name`, `salary`\n\nRow order is not checked for this task.",
+     "starter": "-- Your query",
+     "hints": [
+      "`TOP (5) WITH TIES` needs an `ORDER BY`, and ties are decided by exactly the ORDER BY columns.",
+      "Sort only by `salary`; adding `employee_id` would break every tie."
+     ],
+     "solution": "SELECT TOP (5) WITH TIES employee_id, full_name, salary\nFROM hr.employees\nWHERE termination_date IS NULL\nORDER BY salary;",
+     "explain": "`WITH TIES` keeps reading past row 5 while rows have the same `ORDER BY` value as row 5. Here it returns 7 rows, because five people share the third-lowest salary. Plain `TOP (5)` would return an arbitrary subset of them.",
+     "pg": "PostgreSQL 13 and later: `ORDER BY salary FETCH FIRST 5 ROWS WITH TIES`.",
+     "check": {
+      "kind": "result",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d01-s14",
+     "type": "sql",
+     "title": "E-mail domains",
+     "topic": "CHARINDEX, SUBSTRING, LOWER",
+     "brief": "Extract the e-mail domain for recent Tashkent sign-ups.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "The CRM team wants to know which mail providers new Tashkent customers use.\n\nFor customers from Tashkent City (`region_id = 1`) who signed up **in 2026 or later** and **have an e-mail**, return:\n\n- `customer_id`, `email`\n- `domain`: the part of the e-mail after `@`, in lower case\n- `is_gmail`: 1 when the domain is gmail.com, otherwise 0\n\nSorted by `customer_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "`CHARINDEX('@', email)` gives the position of the @ sign.",
+      "`SUBSTRING(email, start, length)`: start one character after the @.",
+      "`CASE WHEN ... THEN 1 ELSE 0 END` builds the flag."
+     ],
+     "solution": "SELECT customer_id,\n       email,\n       LOWER(SUBSTRING(email, CHARINDEX('@', email) + 1, LEN(email))) AS domain,\n       CASE WHEN LOWER(email) LIKE '%@gmail.com' THEN 1 ELSE 0 END AS is_gmail\nFROM core.customers\nWHERE region_id = 1\n  AND signup_date >= '20260101'\n  AND email IS NOT NULL\nORDER BY customer_id;",
+     "explain": "`CHARINDEX` returns the position of the `@` (counting from 1), and `SUBSTRING(text, start, length)` happily accepts a length that runs past the end, so `LEN(email)` is a safe \"take the rest\". `RIGHT(email, LEN(email) - CHARINDEX('@', email))` is an equally good answer.",
+     "pg": "`SPLIT_PART(email, '@', 2)` does it in one call. The generic equivalents are `POSITION('@' IN email)` or `STRPOS(email, '@')`, `SUBSTRING(email FROM n)` and `LENGTH`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: strings, lists, loops, functions",
+   "cheat": "```\ns.strip()   s.lower()   s.upper()   s.capitalize()   s.replace(a, b)\ns.split(\";\")   \";\".join(parts)   s.startswith(\"x\")   s.isdigit()   \"x\" in s\ns[0]   s[-1]   s[1:4]   len(s)   \"ab\" * 3\nf\"{name} has {n} orders\"     f\"{amount:.2f}\"\n\nnums = [3, 1, 2]\nnums.append(4)      sorted(nums, reverse=True)      nums[:2]      2 in nums\n\nfor item in items: ...\nfor i, item in enumerate(items): ...\nfor i in range(0, 10, 2): ...\n\ndef total(a, b=0):\n    return a + b\n\nraise ValueError(\"amount cannot be negative\")\n\ntry:\n    n = int(text)\nexcept ValueError:\n    n = None\n```\n\n- `round(x, 2)` rounds to two decimals.\n- Slicing never raises: `nums[:100]` on a short list just returns what is there.\n- `sorted(x)` returns a new list; `x.sort()` changes `x` in place.",
+   "tasks": [
+    {
+     "id": "d01-p01",
+     "type": "python",
+     "title": "Clean a phone number",
+     "topic": "string methods and loops",
+     "brief": "Normalise Uzbek phone numbers to the +998XXXXXXXXX format.",
+     "minutes": 8,
+     "level": 1,
+     "ticket": "Phone numbers arrive from sign-up forms in every shape: `+998 (90) 123-45-67`, `998901234567`, `90 123 45 67`.\n\nWrite `clean_phone(raw)` that returns the number as `+998` followed by 9 digits.\n\n- Ignore everything that is not a digit.\n- 12 digits starting with `998`: put `+` in front.\n- Exactly 9 digits: put `+998` in front.\n- Anything else: return an empty string `\"\"`.",
+     "starter": "def clean_phone(raw):\n    pass",
+     "hints": [
+      "Build a new string that holds only the characters where `ch.isdigit()` is true.",
+      "Then look at `len(digits)` and `digits.startswith('998')`."
+     ],
+     "tests": [
+      {
+       "name": "formatted number with brackets and dashes",
+       "code": "expect(clean_phone('+998 (90) 123-45-67'), '+998901234567', \"clean_phone('+998 (90) 123-45-67')\")"
+      },
+      {
+       "name": "12 digits without the plus",
+       "code": "expect(clean_phone('998901234567'), '+998901234567', \"clean_phone('998901234567')\")"
+      },
+      {
+       "name": "9 local digits",
+       "code": "expect(clean_phone('90 123 45 67'), '+998901234567', \"clean_phone('90 123 45 67')\")"
+      },
+      {
+       "name": "dashes everywhere",
+       "code": "expect(clean_phone('+998-93-000-00-01'), '+998930000001', \"clean_phone('+998-93-000-00-01')\")"
+      },
+      {
+       "name": "foreign number is rejected",
+       "code": "expect(clean_phone('8 (495) 123-45-67'), '', \"clean_phone('8 (495) 123-45-67')\")"
+      },
+      {
+       "name": "12 digits that do not start with 998",
+       "code": "expect(clean_phone('777901234567'), '', \"clean_phone('777901234567')\")"
+      },
+      {
+       "name": "empty text",
+       "code": "expect(clean_phone(''), '', \"clean_phone('')\")"
+      }
+     ],
+     "solution": "def clean_phone(raw):\n    digits = \"\"\n    for ch in raw:\n        if ch.isdigit():\n            digits += ch\n    if len(digits) == 12 and digits.startswith(\"998\"):\n        return \"+\" + digits\n    if len(digits) == 9:\n        return \"+998\" + digits\n    return \"\"",
+     "explain": "Strip the noise first, then decide. Once only digits are left, two length checks cover every valid shape. Returning an empty string for bad input lets the caller count or log rejects instead of crashing in the middle of a file."
+    },
+    {
+     "id": "d01-p02",
+     "type": "python",
+     "title": "Order total",
+     "topic": "loops, tuple unpacking, round",
+     "brief": "Compute an order total from quantity, price and discount lines.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "An order is a list of lines. Each line is a tuple `(quantity, unit_price, discount_pct)`.\n\nWrite `order_total(lines)` that returns the order total, **rounded to 2 decimals**.\n\nA line is worth `quantity * unit_price * (100 - discount_pct) / 100`.\n\n```\norder_total([(2, 50000, 10), (1, 199990, 0)])   ->  289990.0\n```",
+     "starter": "def order_total(lines):\n    pass",
+     "hints": [
+      "`for quantity, unit_price, discount_pct in lines:` unpacks each tuple.",
+      "Add each line to a running total, then `round(total, 2)`."
+     ],
+     "tests": [
+      {
+       "name": "single line without discount",
+       "code": "expect(order_total([(1, 100000, 0)]), 100000.0, 'order_total([(1, 100000, 0)])')"
+      },
+      {
+       "name": "two lines, one discounted",
+       "code": "expect(order_total([(2, 50000, 10), (1, 199990, 0)]), 289990.0, 'order_total([(2, 50000, 10), (1, 199990, 0)])')"
+      },
+      {
+       "name": "rounds to two decimals",
+       "code": "expect(order_total([(3, 33333.33, 15)]), 84999.99, 'order_total([(3, 33333.33, 15)])')"
+      },
+      {
+       "name": "empty order is zero",
+       "code": "expect(order_total([]), 0, 'order_total([])')"
+      },
+      {
+       "name": "does not change the input",
+       "code": "data = [(1, 10, 0), (2, 20, 50)]\norder_total(data)\nexpect(data, [(1, 10, 0), (2, 20, 50)], 'the list passed in')"
+      }
+     ],
+     "solution": "def order_total(lines):\n    total = 0\n    for quantity, unit_price, discount_pct in lines:\n        total += quantity * unit_price * (100 - discount_pct) / 100\n    return round(total, 2)",
+     "explain": "Unpacking the tuple in the `for` line gives every value a name, which reads much better than `line[0] * line[1]`. Round once, at the end: rounding every line separately can drift from the true total."
+    },
+    {
+     "id": "d01-p03",
+     "type": "python",
+     "title": "Display names",
+     "topic": "strip, capitalize, f-strings",
+     "brief": "Format a customer's name as first name plus last initial.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "The app greets customers as **first name plus last initial**: `Jasur K.`\n\nWrite `display_name(first, last)`:\n\n- Remove spaces around both parts.\n- First name: first letter upper case, the rest lower case.\n- Then a space, the first letter of the last name in upper case, and a dot.\n- If the last name is empty (or only spaces), return just the first name.\n\n```\ndisplay_name(\"  DILNOZA \", \" yusupova \")  ->  \"Dilnoza Y.\"\ndisplay_name(\"o'tkir\", \"jo'rayev\")        ->  \"O'tkir J.\"\n```",
+     "starter": "def display_name(first, last):\n    pass",
+     "hints": [
+      "`' x '.strip()` removes spaces on both sides.",
+      "`'DILNOZA'.capitalize()` gives `'Dilnoza'`.",
+      "Check the empty last name before you index `last[0]`."
+     ],
+     "tests": [
+      {
+       "name": "simple lower-case input",
+       "code": "expect(display_name('jasur', 'karimov'), 'Jasur K.', \"display_name('jasur', 'karimov')\")"
+      },
+      {
+       "name": "spaces and capitals are cleaned up",
+       "code": "expect(display_name('  DILNOZA ', ' yusupova '), 'Dilnoza Y.', \"display_name('  DILNOZA ', ' yusupova ')\")"
+      },
+      {
+       "name": "apostrophes stay intact",
+       "code": "expect(display_name(\"o'tkir\", \"jo'rayev\"), \"O'tkir J.\", 'display_name(\"o\\'tkir\", \"jo\\'rayev\")')"
+      },
+      {
+       "name": "empty last name",
+       "code": "expect(display_name('Madina', ''), 'Madina', \"display_name('Madina', '')\")"
+      },
+      {
+       "name": "last name of spaces only",
+       "code": "expect(display_name('madina', '   '), 'Madina', \"display_name('madina', '   ')\")"
+      },
+      {
+       "name": "last initial is upper-cased",
+       "code": "expect(display_name('Bobur', \"g'aniyev\"), 'Bobur G.', 'display_name(\"Bobur\", \"g\\'aniyev\")')"
+      }
+     ],
+     "solution": "def display_name(first, last):\n    first = first.strip().capitalize()\n    last = last.strip()\n    if not last:\n        return first\n    return f\"{first} {last[0].upper()}.\"",
+     "explain": "`capitalize()` upper-cases the first character and lower-cases the rest. `title()` looks tempting but treats an apostrophe as a word break, so `\"o'tkir\".title()` gives `O'Tkir`, which is wrong for Uzbek names. `if not last` is true for an empty string, which is why stripping first matters."
+    },
+    {
+     "id": "d01-p04",
+     "type": "python",
+     "title": "Top N values",
+     "topic": "sorted and slicing",
+     "brief": "Return the n largest numbers without changing the input list.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "Write `top_n(numbers, n)` that returns the **n largest values, biggest first**, as a new list.\n\n- If the list has fewer than n values, return all of them (still sorted).\n- The list passed in must stay unchanged.\n\n```\ntop_n([5, 1, 9, 3], 2)  ->  [9, 5]\n```",
+     "starter": "def top_n(numbers, n):\n    pass",
+     "hints": [
+      "`sorted(numbers, reverse=True)` gives a new list, biggest first.",
+      "`some_list[:n]` takes the first n items."
+     ],
+     "tests": [
+      {
+       "name": "two largest",
+       "code": "expect(top_n([5, 1, 9, 3], 2), [9, 5], 'top_n([5, 1, 9, 3], 2)')"
+      },
+      {
+       "name": "n larger than the list",
+       "code": "expect(top_n([2, 7], 5), [7, 2], 'top_n([2, 7], 5)')"
+      },
+      {
+       "name": "duplicates are kept",
+       "code": "expect(top_n([4, 4, 2], 2), [4, 4], 'top_n([4, 4, 2], 2)')"
+      },
+      {
+       "name": "n is zero",
+       "code": "expect(top_n([1, 2, 3], 0), [], 'top_n([1, 2, 3], 0)')"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(top_n([], 3), [], 'top_n([], 3)')"
+      },
+      {
+       "name": "input list is untouched",
+       "code": "data = [3, 1, 2]\ntop_n(data, 2)\nexpect(data, [3, 1, 2], 'the list passed in')"
+      }
+     ],
+     "solution": "def top_n(numbers, n):\n    return sorted(numbers, reverse=True)[:n]",
+     "explain": "`sorted()` returns a new list and leaves the original alone, while `numbers.sort()` would reorder the caller's data: a side effect that causes confusing bugs far from where it happened. A slice never raises, so `[:n]` handles short lists for free."
+    },
+    {
+     "id": "d01-p05",
+     "type": "python",
+     "title": "Value tiers",
+     "topic": "if / elif and raising errors",
+     "brief": "Classify an order amount into a tier and reject negative amounts.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Orders are bucketed by value (UZS):\n\n| amount | tier |\n|---|---|\n| below 200,000 | `small` |\n| 200,000 up to (not including) 1,000,000 | `medium` |\n| 1,000,000 up to (not including) 5,000,000 | `large` |\n| 5,000,000 and above | `vip` |\n\nWrite `value_tier(amount)` that returns the tier name. A negative amount is a data error: raise `ValueError`.",
+     "starter": "def value_tier(amount):\n    pass",
+     "hints": [
+      "Check for the negative amount first and `raise ValueError(...)`.",
+      "Then test `amount < 200_000`, `amount < 1_000_000`, and so on, returning as soon as one matches."
+     ],
+     "tests": [
+      {
+       "name": "zero is small",
+       "code": "expect(value_tier(0), 'small', 'value_tier(0)')"
+      },
+      {
+       "name": "just below 200,000",
+       "code": "expect(value_tier(199999.99), 'small', 'value_tier(199999.99)')"
+      },
+      {
+       "name": "exactly 200,000 is medium",
+       "code": "expect(value_tier(200000), 'medium', 'value_tier(200000)')"
+      },
+      {
+       "name": "just below a million",
+       "code": "expect(value_tier(999999), 'medium', 'value_tier(999999)')"
+      },
+      {
+       "name": "exactly a million is large",
+       "code": "expect(value_tier(1000000), 'large', 'value_tier(1000000)')"
+      },
+      {
+       "name": "exactly five million is vip",
+       "code": "expect(value_tier(5000000), 'vip', 'value_tier(5000000)')"
+      },
+      {
+       "name": "negative amount raises ValueError",
+       "code": "expect_raises(ValueError, value_tier, -1)"
+      }
+     ],
+     "solution": "def value_tier(amount):\n    if amount < 0:\n        raise ValueError(\"amount cannot be negative\")\n    if amount < 200_000:\n        return \"small\"\n    if amount < 1_000_000:\n        return \"medium\"\n    if amount < 5_000_000:\n        return \"large\"\n    return \"vip\"",
+     "explain": "Checking the bands from the smallest upwards means each test needs only one comparison, because everything smaller has already returned. Raising an error for impossible input is better than quietly returning a tier: bad data should stop the load, not flow into a report."
+    },
+    {
+     "id": "d01-p06",
+     "type": "python",
+     "title": "Parse an export line",
+     "topic": "split, replace, type conversion",
+     "brief": "Parse one semicolon-separated export line into typed values.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "A legacy system exports orders like this:\n\n```\n1042;2026-03-14;delivered;1 250 000,50\n```\n\nThe amount uses spaces between thousands and a comma for decimals.\n\nWrite `parse_line(line)` that returns a tuple `(order_id, date, status, amount)`:\n\n- `order_id` as `int`\n- `date` as the text it came with\n- `status` in lower case\n- `amount` as `float`\n\nFields may have spaces around them.",
+     "starter": "def parse_line(line):\n    pass",
+     "hints": [
+      "`line.split(';')` gives a list of four pieces.",
+      "Remove the spaces from the amount, turn the comma into a dot, then call `float()`.",
+      "`return a, b, c, d` returns a tuple."
+     ],
+     "tests": [
+      {
+       "name": "typical line",
+       "code": "expect(parse_line('1042;2026-03-14;delivered;1 250 000,50'), (1042, '2026-03-14', 'delivered', 1250000.5), \"parse_line('1042;2026-03-14;delivered;1 250 000,50')\")"
+      },
+      {
+       "name": "spaces around fields and mixed case",
+       "code": "expect(parse_line(' 7 ; 2026-01-02 ; Cancelled ; 99 000 '), (7, '2026-01-02', 'cancelled', 99000.0), \"parse_line(' 7 ; 2026-01-02 ; Cancelled ; 99 000 ')\")"
+      },
+      {
+       "name": "small decimal amount",
+       "code": "expect(parse_line('3;2026-02-02;returned;0,5'), (3, '2026-02-02', 'returned', 0.5), \"parse_line('3;2026-02-02;returned;0,5')\")"
+      },
+      {
+       "name": "order_id is an int",
+       "code": "expect_true(type(parse_line('15;2026-01-01;delivered;10')[0]) is int, 'order_id must be an int, got ' + type(parse_line('15;2026-01-01;delivered;10')[0]).__name__)"
+      },
+      {
+       "name": "amount is a float",
+       "code": "expect_true(type(parse_line('15;2026-01-01;delivered;10')[3]) is float, 'amount must be a float, got ' + type(parse_line('15;2026-01-01;delivered;10')[3]).__name__)"
+      }
+     ],
+     "solution": "def parse_line(line):\n    parts = line.split(\";\")\n    order_id = int(parts[0].strip())\n    date = parts[1].strip()\n    status = parts[2].strip().lower()\n    amount = float(parts[3].replace(\" \", \"\").replace(\",\", \".\"))\n    return order_id, date, status, amount",
+     "explain": "`float()` understands only a dot as the decimal separator and no spaces, so the text has to be cleaned before converting. `int(' 7 ')` tolerates surrounding spaces on its own, but stripping explicitly keeps the intent obvious. Returning several values separated by commas builds a tuple."
+    },
+    {
+     "id": "d01-p07",
+     "type": "python",
+     "title": "Running balance",
+     "topic": "building lists in a loop",
+     "brief": "Compute a wallet's running balance and find the first overdraft.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "A wallet starts with a balance and receives movements: positive numbers add money, negative numbers take it out.\n\nWrite two functions:\n\n- `running_balance(start, movements)` returns a list with the balance **after each movement**.\n- `first_overdraft(start, movements)` returns the **index** of the first movement that makes the balance negative, or `-1` if that never happens.\n\n```\nrunning_balance(100, [50, -30, -200])  ->  [150, 120, -80]\nfirst_overdraft(100, [50, -30, -200])  ->  2\n```",
+     "starter": "def running_balance(start, movements):\n    pass\n\n\ndef first_overdraft(start, movements):\n    pass",
+     "hints": [
+      "Keep a `balance` variable, update it inside the loop, and append it to a result list.",
+      "`for i, amount in enumerate(movements):` gives you the index.",
+      "Return `i` as soon as the balance drops below zero; return `-1` after the loop."
+     ],
+     "tests": [
+      {
+       "name": "running balance, typical",
+       "code": "expect(running_balance(100, [50, -30, -200]), [150, 120, -80], 'running_balance(100, [50, -30, -200])')"
+      },
+      {
+       "name": "running balance, no movements",
+       "code": "expect(running_balance(40, []), [], 'running_balance(40, [])')"
+      },
+      {
+       "name": "overdraft at the third movement",
+       "code": "expect(first_overdraft(100, [50, -30, -200]), 2, 'first_overdraft(100, [50, -30, -200])')"
+      },
+      {
+       "name": "reaching exactly zero is fine",
+       "code": "expect(first_overdraft(100, [-100]), -1, 'first_overdraft(100, [-100])')"
+      },
+      {
+       "name": "overdraft on the very first movement",
+       "code": "expect(first_overdraft(0, [-1, 5]), 0, 'first_overdraft(0, [-1, 5])')"
+      },
+      {
+       "name": "no movements, no overdraft",
+       "code": "expect(first_overdraft(10, []), -1, 'first_overdraft(10, [])')"
+      }
+     ],
+     "solution": "def running_balance(start, movements):\n    balances = []\n    balance = start\n    for amount in movements:\n        balance += amount\n        balances.append(balance)\n    return balances\n\n\ndef first_overdraft(start, movements):\n    balance = start\n    for i, amount in enumerate(movements):\n        balance += amount\n        if balance < 0:\n            return i\n    return -1",
+     "explain": "Both functions carry state (the balance) from one step to the next, which is the pattern behind every running total. `enumerate` hands you the index together with the value, so there is no need for `range(len(...))`. Returning from inside the loop stops at the first hit."
+    },
+    {
+     "id": "d01-p08",
+     "type": "python",
+     "title": "Mask an e-mail",
+     "topic": "slicing and string repetition",
+     "brief": "Hide the middle of an e-mail's local part for logs.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Logs must not contain full e-mail addresses.\n\nWrite `mask_email(email)` that keeps the first and last character of the part before `@` and replaces everything between them with `*` (one star per hidden character):\n\n```\nmask_email(\"otabek.umarov33@mail.ru\")  ->  \"o*************3@mail.ru\"\nmask_email(\"abc@x.uz\")                 ->  \"a*c@x.uz\"\n```\n\n- If the part before `@` has 1 or 2 characters, replace all of them with stars.\n- If there is no `@`, return the text unchanged.",
+     "starter": "def mask_email(email):\n    pass",
+     "hints": [
+      "`email.split('@', 1)` gives the part before and the part after the @.",
+      "`'*' * 5` is `'*****'`.",
+      "`local[0]` is the first character and `local[-1]` the last."
+     ],
+     "tests": [
+      {
+       "name": "long local part",
+       "code": "expect(mask_email('otabek.umarov33@mail.ru'), 'o*************3@mail.ru', \"mask_email('otabek.umarov33@mail.ru')\")"
+      },
+      {
+       "name": "three characters",
+       "code": "expect(mask_email('abc@x.uz'), 'a*c@x.uz', \"mask_email('abc@x.uz')\")"
+      },
+      {
+       "name": "two characters are fully hidden",
+       "code": "expect(mask_email('ab@x.uz'), '**@x.uz', \"mask_email('ab@x.uz')\")"
+      },
+      {
+       "name": "one character is hidden",
+       "code": "expect(mask_email('a@x.uz'), '*@x.uz', \"mask_email('a@x.uz')\")"
+      },
+      {
+       "name": "text without @ is returned as is",
+       "code": "expect(mask_email('not-an-email'), 'not-an-email', \"mask_email('not-an-email')\")"
+      },
+      {
+       "name": "the domain is untouched",
+       "code": "expect(mask_email('Sardor.Aliyev@Inbox.UZ'), 'S***********v@Inbox.UZ', \"mask_email('Sardor.Aliyev@Inbox.UZ')\")"
+      }
+     ],
+     "solution": "def mask_email(email):\n    if \"@\" not in email:\n        return email\n    local, domain = email.split(\"@\", 1)\n    if len(local) <= 2:\n        masked = \"*\" * len(local)\n    else:\n        masked = local[0] + \"*\" * (len(local) - 2) + local[-1]\n    return masked + \"@\" + domain",
+     "explain": "`split('@', 1)` splits at the first `@` only and always returns two pieces, so the unpacking cannot fail. Multiplying a string repeats it, which builds the row of stars without a loop."
+    },
+    {
+     "id": "d01-p09",
+     "type": "python",
+     "title": "Unique, in order",
+     "topic": "membership tests and list building",
+     "brief": "Remove duplicates from a list while keeping first-seen order.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "Write `unique_in_order(items)` that returns a new list without duplicates, keeping each value at the position where it **first** appeared.\n\n```\nunique_in_order([\"card\", \"cash\", \"card\", \"wallet\", \"cash\"])  ->  [\"card\", \"cash\", \"wallet\"]\n```\n\nValues are compared exactly: `\"A\"` and `\"a\"` are different. The list passed in must stay unchanged.",
+     "starter": "def unique_in_order(items):\n    pass",
+     "hints": [
+      "Start with an empty list and append a value only if it is not in that list yet.",
+      "`if item not in seen:`"
+     ],
+     "tests": [
+      {
+       "name": "payment methods",
+       "code": "expect(unique_in_order(['card', 'cash', 'card', 'wallet', 'cash']), ['card', 'cash', 'wallet'], \"unique_in_order(['card', 'cash', 'card', 'wallet', 'cash'])\")"
+      },
+      {
+       "name": "numbers",
+       "code": "expect(unique_in_order([3, 3, 3]), [3], 'unique_in_order([3, 3, 3])')"
+      },
+      {
+       "name": "case matters",
+       "code": "expect(unique_in_order(['A', 'a', 'A']), ['A', 'a'], \"unique_in_order(['A', 'a', 'A'])\")"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(unique_in_order([]), [], 'unique_in_order([])')"
+      },
+      {
+       "name": "input list is untouched",
+       "code": "data = [1, 1, 2]\nunique_in_order(data)\nexpect(data, [1, 1, 2], 'the list passed in')"
+      }
+     ],
+     "solution": "def unique_in_order(items):\n    seen = []\n    for item in items:\n        if item not in seen:\n            seen.append(item)\n    return seen",
+     "explain": "`list(set(items))` also removes duplicates but forgets the order, which matters when the first occurrence is the one you trust. Looking a value up in a list scans it from the start, so this version slows down on big inputs; tomorrow you will use a set for the lookup and keep the list for the order."
+    },
+    {
+     "id": "d01-p10",
+     "type": "python",
+     "title": "Batches",
+     "topic": "range with a step, slicing",
+     "brief": "Split a list into batches of a fixed size for bulk inserts.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Databases prefer rows in batches, not one by one and not all at once.\n\nWrite `chunk(items, size)` that splits a list into consecutive lists of at most `size` items:\n\n```\nchunk([1, 2, 3, 4, 5], 2)  ->  [[1, 2], [3, 4], [5]]\n```\n\n- An empty list gives an empty list.\n- A `size` of zero or less is a programming error: raise `ValueError`.",
+     "starter": "def chunk(items, size):\n    pass",
+     "hints": [
+      "`range(0, len(items), size)` gives 0, size, 2*size, ...",
+      "`items[start:start + size]` is one batch; a slice that runs past the end is fine."
+     ],
+     "tests": [
+      {
+       "name": "uneven split",
+       "code": "expect(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]], 'chunk([1, 2, 3, 4, 5], 2)')"
+      },
+      {
+       "name": "exact fit",
+       "code": "expect(chunk([1, 2, 3], 3), [[1, 2, 3]], 'chunk([1, 2, 3], 3)')"
+      },
+      {
+       "name": "size larger than the list",
+       "code": "expect(chunk([1, 2, 3], 10), [[1, 2, 3]], 'chunk([1, 2, 3], 10)')"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(chunk([], 4), [], 'chunk([], 4)')"
+      },
+      {
+       "name": "1,000 rows in batches of 7",
+       "code": "parts = chunk(list(range(1000)), 7)\nexpect(len(parts), 143, 'number of batches')\nexpect(len(parts[-1]), 6, 'size of the last batch')\nexpect(sum(len(p) for p in parts), 1000, 'total rows across batches')"
+      },
+      {
+       "name": "size zero raises ValueError",
+       "code": "expect_raises(ValueError, chunk, [1, 2], 0)"
+      },
+      {
+       "name": "negative size raises ValueError",
+       "code": "expect_raises(ValueError, chunk, [1, 2], -3)"
+      }
+     ],
+     "solution": "def chunk(items, size):\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    batches = []\n    for start in range(0, len(items), size):\n        batches.append(items[start:start + size])\n    return batches",
+     "explain": "`range(0, len(items), size)` produces the starting index of every batch, and the slice `items[start:start + size]` simply comes back shorter for the last one. You will use this exact function when loading rows into SQL Server in batches."
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d01-b01",
+     "type": "sql",
+     "title": "Age at sign-up",
+     "topic": "derived tables, DATEDIFF pitfalls, CASE",
+     "brief": "Segment 2025 sign-ups by their exact age on the sign-up date.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "Growth wants to know who the 2025 campaigns attracted.\n\nTake customers who signed up **in 2025** through the **ads** or **organic** channel, are **active**, and have a known birth date. Return the **50 most recent sign-ups**:\n\n- `customer_id`\n- `full_name`: first name, space, last name\n- `signup_date`\n- `age_at_signup`: full years completed on the sign-up date\n- `segment`: `young` below 25, `core` from 25 to 39, `senior` from 40\n\nSorted by `signup_date` descending, then `customer_id`.\n\nCareful: `DATEDIFF(year, ...)` only subtracts the year numbers. Someone born in December 2000 who signs up in January 2025 is 24, not 25.",
+     "starter": "-- Your query",
+     "hints": [
+      "Compute the age in an inner query: `FROM ( SELECT ..., <age expression> AS age_at_signup FROM core.customers WHERE ... ) AS c`.",
+      "Birthday check: `DATEADD(year, DATEDIFF(year, birth_date, signup_date), birth_date) > signup_date` means the birthday has not happened yet that year.",
+      "In the outer query, build `segment` with `CASE WHEN age_at_signup < 25 ...` and apply `TOP (50)` with the ORDER BY."
+     ],
+     "solution": "SELECT TOP (50)\n       customer_id,\n       full_name,\n       signup_date,\n       age_at_signup,\n       CASE\n           WHEN age_at_signup < 25 THEN 'young'\n           WHEN age_at_signup < 40 THEN 'core'\n           ELSE 'senior'\n       END AS segment\nFROM (\n    SELECT customer_id,\n           first_name + ' ' + last_name AS full_name,\n           signup_date,\n           DATEDIFF(year, birth_date, signup_date)\n             - CASE\n                   WHEN DATEADD(year, DATEDIFF(year, birth_date, signup_date), birth_date) > signup_date THEN 1\n                   ELSE 0\n               END AS age_at_signup\n    FROM core.customers\n    WHERE signup_date >= '20250101'\n      AND signup_date <  '20260101'\n      AND signup_channel IN ('ads', 'organic')\n      AND is_active = 1\n      AND birth_date IS NOT NULL\n) AS c\nORDER BY signup_date DESC, customer_id;",
+     "explain": "`DATEDIFF(year, a, b)` counts year boundaries crossed, so it overstates the age until the birthday has passed. The fix: add that many years to the birth date, and if the result lands after the sign-up date, subtract one. The inner query (a derived table) computes the age once, so the outer query can use it by name in `CASE`; an alias cannot be reused inside the same SELECT list.",
+     "pg": "`EXTRACT(YEAR FROM AGE(signup_date, birth_date))` returns completed years directly. Strings are joined with `||`, and `LIMIT 50` replaces `TOP (50)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d01-b02",
+     "type": "python",
+     "title": "Daily sales from raw lines",
+     "topic": "combining parsing, loops and error handling",
+     "brief": "Total delivered sales from messy export lines, counting rejects.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "You receive the day's export as a list of text lines in the format from the earlier task:\n\n```\norder_id;date;status;amount\n```\n\nReal files are messy. Write `summarize_sales(lines)` that returns a tuple\n`(delivered_total, delivered_count, skipped_count)`:\n\n- Ignore blank lines completely (they are not counted anywhere).\n- A line is **malformed** when it does not have exactly 4 fields, or when `order_id` is not a whole number, or when the amount is not a number. Count malformed lines in `skipped_count` and move on.\n- Only lines with status `delivered` (any letter case) add to the total and the count.\n- Amounts look like `1 250 000,50`. Round the total to 2 decimals.",
+     "starter": "def summarize_sales(lines):\n    pass",
+     "hints": [
+      "Handle the cases in this order: blank line, wrong number of fields, conversion errors, then the status check.",
+      "Wrap `int(...)` and `float(...)` in `try:` / `except ValueError:` and count the line as skipped in the except branch.",
+      "`continue` skips to the next line of the loop."
+     ],
+     "tests": [
+      {
+       "name": "mixed real-world input",
+       "code": "lines = ['1;2026-03-14;delivered;1 250 000,50', '2;2026-03-14;cancelled;90 000', '', 'oops', '3;2026-03-14;DELIVERED;49 999,50', 'x;2026-03-14;delivered;10', '4;2026-03-14;delivered;abc', '5;2026-03-15;delivered;1000;extra']\nexpect(summarize_sales(lines), (1300000.0, 2, 4), 'summarize_sales(lines)')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(summarize_sales([]), (0, 0, 0), 'summarize_sales([])')"
+      },
+      {
+       "name": "blank and whitespace lines are ignored, not skipped",
+       "code": "expect(summarize_sales(['', '   ', '8;2026-01-01;delivered;100']), (100.0, 1, 0), \"summarize_sales(['', '   ', '8;2026-01-01;delivered;100'])\")"
+      },
+      {
+       "name": "non-delivered orders are valid but not summed",
+       "code": "expect(summarize_sales(['1;2026-01-01;returned;500', '2;2026-01-01;shipped;700']), (0, 0, 0), 'two valid, non-delivered lines')"
+      },
+      {
+       "name": "total is rounded to two decimals",
+       "code": "expect(summarize_sales(['1;2026-01-01;delivered;0,104', '2;2026-01-01;delivered;0,2']), (0.3, 2, 0), 'rounding of 0.104 + 0.2')"
+      },
+      {
+       "name": "spaces around fields",
+       "code": "expect(summarize_sales([' 9 ; 2026-01-01 ; Delivered ; 2 500 ']), (2500.0, 1, 0), 'line with spaces around fields')"
+      }
+     ],
+     "solution": "def summarize_sales(lines):\n    total = 0.0\n    delivered = 0\n    skipped = 0\n    for line in lines:\n        if not line.strip():\n            continue\n        parts = line.split(\";\")\n        if len(parts) != 4:\n            skipped += 1\n            continue\n        try:\n            int(parts[0].strip())\n            amount = float(parts[3].replace(\" \", \"\").replace(\",\", \".\"))\n        except ValueError:\n            skipped += 1\n            continue\n        if parts[2].strip().lower() == \"delivered\":\n            total += amount\n            delivered += 1\n    return round(total, 2), delivered, skipped",
+     "explain": "This is the skeleton of every file loader: skip noise, validate, convert, then apply the business rule, and count what you rejected so someone can investigate. `try` / `except ValueError` turns a failed conversion into a decision instead of a crash. `continue` jumps to the next line and keeps the main path of the loop flat."
+    }
+   ]
+  }
+ ]
+}

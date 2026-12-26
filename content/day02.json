@@ -1,0 +1,728 @@
+{
+ "id": "d02",
+ "title": "Aggregation and collections",
+ "intro": "Yesterday you picked rows. Today you squeeze many rows into few: counts, sums and averages in SQL, and the dicts and sets that do the same job in Python.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: GROUP BY, HAVING and your first joins",
+   "cheat": "```\nSELECT   col, COUNT(*) AS n, SUM(x) AS total\nFROM     schema.table\nWHERE    row_filter            -- filters rows BEFORE grouping\nGROUP BY col\nHAVING   COUNT(*) >= 5         -- filters groups AFTER grouping\nORDER BY n DESC;\n```\n\n- `COUNT(*)` counts rows. `COUNT(col)` counts rows where `col` is not NULL. `COUNT(DISTINCT col)` counts different values.\n- `SUM`, `AVG`, `MIN`, `MAX` skip NULL. `AVG` divides by the number of non-NULL values.\n- **Rule:** every column in SELECT is either inside an aggregate or listed in GROUP BY.\n- **Conditional aggregation:** `SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END)` counts only some rows of the group.\n- **Percentages:** write `100.0 * part / whole`. With two integers, `/` cuts off the decimals (`7 / 2` is `3`).\n- **Group by a month:** `DATEFROMPARTS(YEAR(d), MONTH(d), 1)` turns any date into the first day of its month.\n\n```\nSELECT o.order_id, c.first_name\nFROM   market.orders   AS o\nJOIN   core.customers  AS c ON c.customer_id = o.customer_id;\n```\n\n- `JOIN` (inner join) keeps only rows that have a match on both sides.\n- Joining a parent to its children repeats the parent row once per child. Count parents with `COUNT(DISTINCT parent_id)`.\n- Line total of an order item: `quantity * unit_price * (100 - discount_pct) / 100`",
+   "tasks": [
+    {
+     "id": "d02-s01",
+     "type": "sql",
+     "title": "Orders by status",
+     "topic": "COUNT with GROUP BY",
+     "brief": "Number of orders per status.",
+     "minutes": 4,
+     "level": 1,
+     "ticket": "The ops lead opens every Monday with one question: where do our orders stand?\n\nReturn one row per status:\n\n- `status`, `orders` (how many orders have it)\n- biggest group first, then `status`",
+     "starter": "-- Your query",
+     "hints": [
+      "`GROUP BY status` makes one row per status.",
+      "`COUNT(*)` counts the rows in each group."
+     ],
+     "solution": "SELECT status, COUNT(*) AS orders\nFROM market.orders\nGROUP BY status\nORDER BY orders DESC, status;",
+     "explain": "`GROUP BY` folds all rows with the same status into one row, and `COUNT(*)` counts the rows that were folded.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s02",
+     "type": "sql",
+     "title": "E-mail coverage by channel",
+     "topic": "COUNT(*) versus COUNT(column)",
+     "brief": "Customers with and without e-mail per sign-up channel.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Before planning a newsletter, marketing wants to know how many customers per sign-up channel can actually receive e-mail.\n\nOne row per `signup_channel`:\n\n- `signup_channel`\n- `total`: all customers of the channel\n- `with_email`: customers who have an e-mail\n- `without_email`: customers who do not\n\nSorted by `signup_channel`.",
+     "starter": "-- Your query",
+     "hints": [
+      "`COUNT(column)` ignores NULLs; `COUNT(*)` does not.",
+      "Subtract one from the other for the missing ones."
+     ],
+     "solution": "SELECT signup_channel,\n       COUNT(*) AS total,\n       COUNT(email) AS with_email,\n       COUNT(*) - COUNT(email) AS without_email\nFROM core.customers\nGROUP BY signup_channel\nORDER BY signup_channel;",
+     "explain": "`COUNT(email)` skips rows where `email` is NULL, so the difference from `COUNT(*)` is exactly the number of missing values. This pair is the quickest data-quality check there is.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s03",
+     "type": "sql",
+     "title": "Monthly health of 2025",
+     "topic": "conditional aggregation, percentages",
+     "brief": "Monthly order counts, delivered counts and cancellation rate for 2025.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "The COO wants 2025 on one screen, month by month.\n\nOne row per month of **2025**:\n\n- `month_no`: 1 to 12\n- `orders`: orders placed that month\n- `delivered`: how many of them have status delivered\n- `cancelled_pct`: share of cancelled orders in percent, **rounded to 1 decimal**\n\nSorted by `month_no`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Group by `MONTH(order_date)`, and restrict the year in WHERE.",
+      "`SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END)` counts only delivered orders.",
+      "For the percentage, start with `100.0 *` so the division keeps decimals."
+     ],
+     "solution": "SELECT MONTH(order_date) AS month_no,\n       COUNT(*) AS orders,\n       SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS delivered,\n       ROUND(100.0 * SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) / COUNT(*), 1) AS cancelled_pct\nFROM market.orders\nWHERE order_date >= '20250101'\n  AND order_date <  '20260101'\nGROUP BY MONTH(order_date)\nORDER BY month_no;",
+     "explain": "A `CASE` inside `SUM` turns each row into 1 or 0, so one pass over the table produces several differently filtered counts side by side. The `100.0` matters: both counts are integers, and integer division would give 0 for every month.",
+     "pg": "`EXTRACT(MONTH FROM order_date)` instead of `MONTH()`. PostgreSQL also has a shorter form for conditional counts: `COUNT(*) FILTER (WHERE status = 'delivered')`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s04",
+     "type": "sql",
+     "title": "Big baskets",
+     "topic": "HAVING",
+     "brief": "Orders whose items add up to at least 30 million UZS.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Fraud monitoring reviews every very large basket.\n\nUsing `market.order_items`, compute per order:\n\n- `order_id`\n- `items`: number of lines\n- `units`: total quantity\n- `order_value`: sum of the line totals\n\nKeep only orders worth **30,000,000 UZS or more**. Biggest first, then `order_id`.\n\nA line total is `quantity * unit_price * (100 - discount_pct) / 100`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Group by `order_id`.",
+      "A condition on a SUM goes into `HAVING`, after `GROUP BY`.",
+      "Repeat the SUM expression in HAVING; the alias is not visible there."
+     ],
+     "solution": "SELECT order_id,\n       COUNT(*) AS items,\n       SUM(quantity) AS units,\n       SUM(quantity * unit_price * (100 - discount_pct) / 100) AS order_value\nFROM market.order_items\nGROUP BY order_id\nHAVING SUM(quantity * unit_price * (100 - discount_pct) / 100) >= 30000000\nORDER BY order_value DESC, order_id;",
+     "explain": "`WHERE` cannot filter on an aggregate, because it runs before the groups exist. `HAVING` runs after grouping and exists for exactly this. SQL Server does not accept the alias in `HAVING`, so the expression is written out again.",
+     "pg": "Identical logic. PostgreSQL also rejects a SELECT alias in `HAVING`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s05",
+     "type": "sql",
+     "title": "Price bands per category",
+     "topic": "several aggregates, HAVING on COUNT",
+     "brief": "Price range and average for well-stocked categories.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Pricing wants the price spread of the categories that have a real assortment.\n\nFor **active** products, one row per `category_id`:\n\n- `category_id`, `products` (count), `min_price`, `max_price`\n- `avg_price` rounded to 0 decimals\n\nOnly categories with **at least 35 active products**. Highest `avg_price` first, then `category_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Filter inactive products in WHERE, small categories in HAVING.",
+      "`ROUND(AVG(price), 0)`"
+     ],
+     "solution": "SELECT category_id,\n       COUNT(*) AS products,\n       MIN(price) AS min_price,\n       MAX(price) AS max_price,\n       ROUND(AVG(price), 0) AS avg_price\nFROM market.products\nWHERE is_active = 1\nGROUP BY category_id\nHAVING COUNT(*) >= 35\nORDER BY avg_price DESC, category_id;",
+     "explain": "`WHERE is_active = 1` removes rows before grouping; `HAVING COUNT(*) >= 35` removes whole groups afterwards. Put a condition in WHERE whenever it does not need an aggregate: fewer rows reach the grouping step, and the query reads more honestly.",
+     "pg": "Identical in PostgreSQL (with `is_active = true`).",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s06",
+     "type": "sql",
+     "title": "Who ordered on the last day",
+     "topic": "INNER JOIN",
+     "brief": "Orders of 30 June 2026 with the customer's name.",
+     "minutes": 6,
+     "level": 1,
+     "drill": true,
+     "ticket": "Support needs the orders of **30 June 2026** together with the customer's name.\n\n- `order_id`, `order_date`, `first_name`, `last_name`, `status`\n- sorted by `order_date`, then `order_id`\n\nThe names live in `core.customers`; the orders in `market.orders`.",
+     "starter": "-- Your query",
+     "hints": [
+      "`FROM market.orders AS o JOIN core.customers AS c ON c.customer_id = o.customer_id`",
+      "One whole day is a half-open range again."
+     ],
+     "solution": "SELECT o.order_id, o.order_date, c.first_name, c.last_name, o.status\nFROM market.orders AS o\nJOIN core.customers AS c ON c.customer_id = o.customer_id\nWHERE o.order_date >= '20260630'\n  AND o.order_date <  '20260701'\nORDER BY o.order_date, o.order_id;",
+     "explain": "The `ON` clause says how a row of one table finds its partner in the other: here through the foreign key `customer_id`. Short table aliases (`o`, `c`) keep the query readable, and prefixing every column tells the reader where it comes from.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s07",
+     "type": "sql",
+     "title": "Orders per region in 2026",
+     "topic": "JOIN with GROUP BY",
+     "brief": "Number of 2026 orders per delivery region.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Logistics is planning courier capacity.\n\nFor orders placed **in 2026**, count orders per **delivery region**:\n\n- `region_name`, `orders`\n- busiest region first, then `region_name`\n\nThe delivery region of an order is `delivery_region_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Join `market.orders` to `core.regions` on `delivery_region_id = region_id`.",
+      "Group by the region name."
+     ],
+     "solution": "SELECT r.region_name, COUNT(*) AS orders\nFROM market.orders AS o\nJOIN core.regions AS r ON r.region_id = o.delivery_region_id\nWHERE o.order_date >= '20260101'\nGROUP BY r.region_name\nORDER BY orders DESC, r.region_name;",
+     "explain": "Join first to bring in the readable name, then group by it. Each order has exactly one delivery region, so the join does not multiply rows and `COUNT(*)` still counts orders.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s08",
+     "type": "sql",
+     "title": "Best-selling categories",
+     "topic": "joining three tables",
+     "brief": "Units sold per product category.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Which categories move the most units?\n\nCount units across **all order items, whatever the order status**:\n\n- `category_name`, `units` (sum of quantity)\n- best seller first, then `category_name`\n\nPath: `market.order_items` to `market.products` to `market.categories`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Two joins: items to products on `product_id`, products to categories on `category_id`.",
+      "`SUM(oi.quantity)` per category name."
+     ],
+     "solution": "SELECT c.category_name, SUM(oi.quantity) AS units\nFROM market.order_items AS oi\nJOIN market.products AS p ON p.product_id = oi.product_id\nJOIN market.categories AS c ON c.category_id = p.category_id\nGROUP BY c.category_name\nORDER BY units DESC, c.category_name;",
+     "explain": "Each extra `JOIN` hangs one more table onto the row you already have. Walk the foreign keys in order: an item knows its product, and the product knows its category.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s09",
+     "type": "sql",
+     "title": "Delivered revenue by month",
+     "topic": "grouping by month, COUNT(DISTINCT) after a join",
+     "brief": "Monthly delivered revenue, order count and average order value for 2026.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "The finance dashboard needs delivered revenue per month for **2026** (orders placed from 1 January 2026).\n\nOnly **delivered** orders count. One row per month:\n\n- `month_start`: the first day of the month, as a date\n- `orders`: number of delivered orders\n- `revenue`: sum of line totals (delivery fees are not revenue)\n- `avg_order_value`: revenue divided by orders, rounded to 0 decimals\n\nSorted by `month_start`.\n\nAn order with three items appears three times after the join. Count it once.",
+     "starter": "-- Your query",
+     "hints": [
+      "`DATEFROMPARTS(YEAR(o.order_date), MONTH(o.order_date), 1)` is the first day of the month. Use the same expression in GROUP BY.",
+      "Orders: `COUNT(DISTINCT o.order_id)`.",
+      "Average order value: the revenue SUM divided by the distinct order count, wrapped in `ROUND(..., 0)`."
+     ],
+     "solution": "SELECT DATEFROMPARTS(YEAR(o.order_date), MONTH(o.order_date), 1) AS month_start,\n       COUNT(DISTINCT o.order_id) AS orders,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue,\n       ROUND(SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) / COUNT(DISTINCT o.order_id), 0) AS avg_order_value\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nWHERE o.status = 'delivered'\n  AND o.order_date >= '20260101'\nGROUP BY DATEFROMPARTS(YEAR(o.order_date), MONTH(o.order_date), 1)\nORDER BY month_start;",
+     "explain": "After joining orders to their items, the grain of the result is one row per **item**. `COUNT(*)` would count items, so orders are counted with `COUNT(DISTINCT o.order_id)`. Always ask what one row means after a join; most wrong totals in reports come from skipping that question.",
+     "pg": "`date_trunc('month', o.order_date)::date` gives the first day of the month. PostgreSQL lets you group by the alias: `GROUP BY month_start`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s10",
+     "type": "sql",
+     "title": "Serial cancellers",
+     "topic": "WHERE versus HAVING",
+     "brief": "Customers with four or more cancelled orders.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Customer care wants to talk to people who keep cancelling.\n\nReturn customers with **4 or more cancelled orders**:\n\n- `customer_id`, `cancelled` (number of cancelled orders)\n- most cancellations first, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Keep only cancelled orders in WHERE, then group by customer.",
+      "`HAVING COUNT(*) >= 4`"
+     ],
+     "solution": "SELECT customer_id, COUNT(*) AS cancelled\nFROM market.orders\nWHERE status = 'cancelled'\nGROUP BY customer_id\nHAVING COUNT(*) >= 4\nORDER BY cancelled DESC, customer_id;",
+     "explain": "Two filters, two places: `status = 'cancelled'` is about single rows, so it belongs in WHERE; \"4 or more\" is about a group, so it belongs in HAVING. A good way to remember it: WHERE decides which rows are counted, HAVING decides which counts are shown.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s11",
+     "type": "sql",
+     "title": "Sellers worth featuring",
+     "topic": "join, filter, conditional aggregation, HAVING",
+     "brief": "Catalogue size and stock-outs of highly rated sellers.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "The homepage will feature reliable sellers with a decent catalogue.\n\nFor sellers with a **rating of 4.5 or higher**, compute across all their products:\n\n- `seller_name`\n- `products`: number of products\n- `out_of_stock`: how many have `stock_qty = 0`\n- `avg_price` rounded to 0 decimals\n\nOnly sellers with **at least 5 products**. Biggest catalogue first, then `seller_name`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Join products to sellers, filter the rating in WHERE.",
+      "Count out-of-stock products with `SUM(CASE WHEN p.stock_qty = 0 THEN 1 ELSE 0 END)`.",
+      "`HAVING COUNT(*) >= 5`"
+     ],
+     "solution": "SELECT s.seller_name,\n       COUNT(*) AS products,\n       SUM(CASE WHEN p.stock_qty = 0 THEN 1 ELSE 0 END) AS out_of_stock,\n       ROUND(AVG(p.price), 0) AS avg_price\nFROM market.products AS p\nJOIN market.sellers AS s ON s.seller_id = p.seller_id\nWHERE s.rating >= 4.5\nGROUP BY s.seller_id, s.seller_name\nHAVING COUNT(*) >= 5\nORDER BY products DESC, s.seller_name;",
+     "explain": "Sellers with no rating (NULL) drop out on their own, because `NULL >= 4.5` is not true. Grouping by `seller_id` as well as the name is a safety habit: two different sellers could share a name, and grouping by name alone would merge them.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-s12",
+     "type": "sql",
+     "title": "What AVG does with NULL",
+     "topic": "aggregates and NULL",
+     "brief": "Compare the average seller rating with and without unrated sellers.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "A manager says \"the average seller rating is 4.09\", another says \"it is 3.65\". Both ran a query. Show where the two numbers come from.\n\nReturn **one row**:\n\n- `sellers`: number of sellers\n- `rated`: sellers that have a rating\n- `avg_rated`: average rating of rated sellers, rounded to 2 decimals\n- `avg_if_missing_is_zero`: average when a missing rating is counted as 0, rounded to 2 decimals",
+     "starter": "-- Your query",
+     "hints": [
+      "Without GROUP BY, aggregates collapse the whole table into one row.",
+      "`AVG(rating)` ignores NULL. `AVG(ISNULL(rating, 0))` does not."
+     ],
+     "solution": "SELECT COUNT(*) AS sellers,\n       COUNT(rating) AS rated,\n       ROUND(AVG(rating), 2) AS avg_rated,\n       ROUND(AVG(ISNULL(rating, 0)), 2) AS avg_if_missing_is_zero\nFROM market.sellers;",
+     "explain": "`AVG` skips NULL, so it divides by 107 rated sellers. Replacing NULL with 0 keeps all 120 in the calculation and drags the average down. Neither number is wrong by itself; the definition has to be chosen and written down. Expect this as an interview question.",
+     "pg": "`COALESCE(rating, 0)` instead of `ISNULL(rating, 0)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: dicts, sets, comprehensions, sorting",
+   "cheat": "```\nd = {\"card\": 3, \"cash\": 1}\nd[\"card\"]            d.get(\"wallet\", 0)         \"cash\" in d\nd[\"wallet\"] = 2      d.setdefault(\"x\", [])      del d[\"cash\"]\nfor key, value in d.items(): ...\n\ns = {1, 2, 3}        s.add(4)        3 in s\na | b   union        a & b   common          a - b   only in a\n\n[x * 2 for x in nums if x > 0]               # list comprehension\n{k: v for k, v in pairs}                     # dict comprehension\n{x.lower() for x in names}                   # set comprehension\n\nsorted(rows, key=lambda r: r[\"amount\"], reverse=True)\nsorted(pairs, key=lambda p: (-p[1], p[0]))   # amount descending, then id ascending\n\nfor i, row in enumerate(rows, start=1): ...\nfor name, value in zip(header, row): ...\ndict(zip(header, row))\n{**original, \"new_key\": 1}                   # copy of a dict with one more key\n```\n\n- Looking a key up in a dict or a set takes the same time whether it holds ten items or ten million. Looking a value up in a list scans the list.\n- Dicts keep insertion order.",
+   "tasks": [
+    {
+     "id": "d02-p01",
+     "type": "python",
+     "title": "Count by value",
+     "topic": "dict counting with get",
+     "brief": "Count how often each value appears in a list.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "Write `count_by(items)` that returns a dict mapping each value to the number of times it appears.\n\n```\ncount_by([\"delivered\", \"cancelled\", \"delivered\"])  ->  {\"delivered\": 2, \"cancelled\": 1}\n```\n\nWrite it with a plain dict today. (`collections.Counter` does the same in one call; it comes on day 6.)",
+     "starter": "def count_by(items):\n    pass",
+     "hints": [
+      "`d.get(key, 0)` returns 0 when the key is missing.",
+      "`counts[item] = counts.get(item, 0) + 1`"
+     ],
+     "tests": [
+      {
+       "name": "order statuses",
+       "code": "expect(count_by(['delivered', 'cancelled', 'delivered']), {'delivered': 2, 'cancelled': 1}, \"count_by(['delivered', 'cancelled', 'delivered'])\")"
+      },
+      {
+       "name": "numbers",
+       "code": "expect(count_by([1, 1, 2, 1]), {1: 3, 2: 1}, 'count_by([1, 1, 2, 1])')"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(count_by([]), {}, 'count_by([])')"
+      },
+      {
+       "name": "single value",
+       "code": "expect(count_by(['card']), {'card': 1}, \"count_by(['card'])\")"
+      }
+     ],
+     "solution": "def count_by(items):\n    counts = {}\n    for item in items:\n        counts[item] = counts.get(item, 0) + 1\n    return counts",
+     "explain": "`counts.get(item, 0)` returns 0 for a key that is not there yet, so the first sighting and every later one are handled by the same line. This is GROUP BY with COUNT(*), written by hand."
+    },
+    {
+     "id": "d02-p02",
+     "type": "python",
+     "title": "Group amounts by customer",
+     "topic": "dict of lists",
+     "brief": "Collect payment amounts per customer, keeping their order.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Payments arrive as `(customer_id, amount)` tuples.\n\nWrite `group_amounts(rows)` that returns a dict: each customer id maps to the **list of their amounts, in arrival order**.\n\n```\ngroup_amounts([(1, 100), (2, 50), (1, 25)])  ->  {1: [100, 25], 2: [50]}\n```",
+     "starter": "def group_amounts(rows):\n    pass",
+     "hints": [
+      "For a new customer, start with an empty list; then append.",
+      "`groups.setdefault(customer_id, []).append(amount)` does both steps."
+     ],
+     "tests": [
+      {
+       "name": "two customers",
+       "code": "expect(group_amounts([(1, 100), (2, 50), (1, 25)]), {1: [100, 25], 2: [50]}, 'group_amounts([(1, 100), (2, 50), (1, 25)])')"
+      },
+      {
+       "name": "arrival order is kept",
+       "code": "expect(group_amounts([(7, 3), (7, 1), (7, 2)]), {7: [3, 1, 2]}, 'group_amounts([(7, 3), (7, 1), (7, 2)])')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(group_amounts([]), {}, 'group_amounts([])')"
+      }
+     ],
+     "solution": "def group_amounts(rows):\n    groups = {}\n    for customer_id, amount in rows:\n        groups.setdefault(customer_id, []).append(amount)\n    return groups",
+     "explain": "`setdefault(key, [])` returns the list stored under the key, creating an empty one first if needed, so you can append in the same breath. The long form is an `if key not in groups:` check, and both are fine."
+    },
+    {
+     "id": "d02-p03",
+     "type": "python",
+     "title": "Top spenders",
+     "topic": "aggregating, sorting with a key",
+     "brief": "Rank customers by total spend with a deterministic tie-break.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `top_spenders(rows, n)`.\n\n`rows` is a list of `(customer_id, amount)` tuples. Return the **n customers with the highest total**, as a list of `(customer_id, total)` tuples:\n\n- highest total first\n- equal totals: lower `customer_id` first\n\n```\ntop_spenders([(1, 100), (2, 300), (1, 250), (3, 300)], 2)  ->  [(1, 350), (2, 300)]\n```",
+     "starter": "def top_spenders(rows, n):\n    pass",
+     "hints": [
+      "First build a dict of totals per customer.",
+      "`sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))` sorts by total descending, then id ascending.",
+      "Slice the first n."
+     ],
+     "tests": [
+      {
+       "name": "top two",
+       "code": "expect(top_spenders([(1, 100), (2, 300), (1, 250), (3, 300)], 2), [(1, 350), (2, 300)], 'top_spenders(rows, 2)')"
+      },
+      {
+       "name": "tie is broken by customer id",
+       "code": "expect(top_spenders([(1, 100), (2, 300), (1, 250), (3, 300)], 3), [(1, 350), (2, 300), (3, 300)], 'top_spenders(rows, 3)')"
+      },
+      {
+       "name": "tie where the smaller id arrives later",
+       "code": "expect(top_spenders([(5, 10), (4, 10)], 2), [(4, 10), (5, 10)], 'top_spenders([(5, 10), (4, 10)], 2)')"
+      },
+      {
+       "name": "n larger than the number of customers",
+       "code": "expect(top_spenders([(9, 1)], 5), [(9, 1)], 'top_spenders([(9, 1)], 5)')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(top_spenders([], 3), [], 'top_spenders([], 3)')"
+      }
+     ],
+     "solution": "def top_spenders(rows, n):\n    totals = {}\n    for customer_id, amount in rows:\n        totals[customer_id] = totals.get(customer_id, 0) + amount\n    ranked = sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))\n    return ranked[:n]",
+     "explain": "The sort key is a tuple: Python compares the first elements, and only on a tie the second. Negating the total sorts it descending while the id stays ascending, which `reverse=True` alone cannot do. `totals.items()` already yields `(key, value)` tuples."
+    },
+    {
+     "id": "d02-p04",
+     "type": "python",
+     "title": "Reachable e-mails",
+     "topic": "comprehensions with a condition, sets",
+     "brief": "Collect unique lower-case e-mails of active customers.",
+     "minutes": 5,
+     "level": 1,
+     "ticket": "Each customer is a dict like `{\"id\": 3, \"email\": \"Aziz@Mail.ru\", \"is_active\": True}`. The e-mail can be `None` or an empty string.\n\nWrite `active_emails(customers)` that returns the e-mails of **active** customers:\n\n- lower case\n- each address once\n- sorted alphabetically\n\n```\nactive_emails([{\"id\": 1, \"email\": \"B@x.uz\", \"is_active\": True},\n               {\"id\": 2, \"email\": \"a@x.uz\", \"is_active\": True},\n               {\"id\": 3, \"email\": \"b@x.uz\", \"is_active\": True}])  ->  [\"a@x.uz\", \"b@x.uz\"]\n```",
+     "starter": "def active_emails(customers):\n    pass",
+     "hints": [
+      "Curly braces with a `for` inside build a set: `{expr for c in customers if condition}`.",
+      "`if c['is_active'] and c['email']` filters out inactive customers, None and empty strings.",
+      "`sorted(a_set)` returns a sorted list."
+     ],
+     "tests": [
+      {
+       "name": "lower-cased, unique, sorted",
+       "code": "cs = [{'id': 1, 'email': 'B@x.uz', 'is_active': True}, {'id': 2, 'email': 'a@x.uz', 'is_active': True}, {'id': 3, 'email': 'b@x.uz', 'is_active': True}]\nexpect(active_emails(cs), ['a@x.uz', 'b@x.uz'], 'active_emails(customers)')"
+      },
+      {
+       "name": "inactive customers are left out",
+       "code": "cs = [{'id': 1, 'email': 'a@x.uz', 'is_active': False}, {'id': 2, 'email': 'c@x.uz', 'is_active': True}]\nexpect(active_emails(cs), ['c@x.uz'], 'active_emails(customers)')"
+      },
+      {
+       "name": "None and empty e-mails are left out",
+       "code": "cs = [{'id': 1, 'email': None, 'is_active': True}, {'id': 2, 'email': '', 'is_active': True}, {'id': 3, 'email': 'z@x.uz', 'is_active': True}]\nexpect(active_emails(cs), ['z@x.uz'], 'active_emails(customers)')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(active_emails([]), [], 'active_emails([])')"
+      }
+     ],
+     "solution": "def active_emails(customers):\n    emails = {c[\"email\"].lower() for c in customers if c[\"is_active\"] and c[\"email\"]}\n    return sorted(emails)",
+     "explain": "A set comprehension filters, transforms and removes duplicates in one expression. `c[\"email\"]` is falsy for both `None` and `\"\"`, and because `and` stops at the first false part, `.lower()` is never called on `None`. `sorted()` turns the set back into an ordered list."
+    },
+    {
+     "id": "d02-p05",
+     "type": "python",
+     "title": "A join in Python",
+     "topic": "dict lookup as a hash join",
+     "brief": "Attach region names to customer records with a lookup dict.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "You have two lists of dicts, like two tables:\n\n```\ncustomers = [{\"id\": 1, \"name\": \"Aziz\", \"region_id\": 6}, {\"id\": 2, \"name\": \"Lola\", \"region_id\": 99}]\nregions   = [{\"region_id\": 6, \"region_name\": \"Samarkand\"}]\n```\n\nWrite `attach_region(customers, regions)` that returns a **new** list of customer dicts, each with one more key, `region_name`. Use `None` when the region is unknown.\n\n```\n->  [{\"id\": 1, \"name\": \"Aziz\", \"region_id\": 6, \"region_name\": \"Samarkand\"},\n     {\"id\": 2, \"name\": \"Lola\", \"region_id\": 99, \"region_name\": None}]\n```\n\nKeep the customer order. Do not modify the dicts you were given.",
+     "starter": "def attach_region(customers, regions):\n    pass",
+     "hints": [
+      "Build `{region_id: region_name}` first with a dict comprehension.",
+      "`{**c, 'region_name': value}` creates a copy of dict `c` with one more key.",
+      "`names.get(key)` returns None when the key is missing."
+     ],
+     "tests": [
+      {
+       "name": "matched and unmatched customers",
+       "code": "cs = [{'id': 1, 'name': 'Aziz', 'region_id': 6}, {'id': 2, 'name': 'Lola', 'region_id': 99}]\nrs = [{'region_id': 6, 'region_name': 'Samarkand'}, {'region_id': 1, 'region_name': 'Tashkent City'}]\nexpect(attach_region(cs, rs), [{'id': 1, 'name': 'Aziz', 'region_id': 6, 'region_name': 'Samarkand'}, {'id': 2, 'name': 'Lola', 'region_id': 99, 'region_name': None}], 'attach_region(customers, regions)')"
+      },
+      {
+       "name": "the original dicts are not modified",
+       "code": "cs = [{'id': 1, 'name': 'Aziz', 'region_id': 6}]\nrs = [{'region_id': 6, 'region_name': 'Samarkand'}]\nattach_region(cs, rs)\nexpect(cs, [{'id': 1, 'name': 'Aziz', 'region_id': 6}], 'the customers list passed in')"
+      },
+      {
+       "name": "no regions at all",
+       "code": "expect(attach_region([{'id': 5, 'name': 'Umid', 'region_id': 3}], []), [{'id': 5, 'name': 'Umid', 'region_id': 3, 'region_name': None}], 'attach_region with an empty regions list')"
+      },
+      {
+       "name": "no customers",
+       "code": "expect(attach_region([], [{'region_id': 6, 'region_name': 'Samarkand'}]), [], 'attach_region with no customers')"
+      },
+      {
+       "name": "fast enough for 20,000 customers",
+       "code": "rs = [{'region_id': i, 'region_name': 'R' + str(i)} for i in range(2000)]\ncs = [{'id': i, 'name': 'c', 'region_id': i % 2500} for i in range(20000)]\nout = attach_region(cs, rs)\nexpect(out[1999]['region_name'], 'R1999', 'region of customer 1999')\nexpect(out[2400]['region_name'], None, 'region of customer 2400')"
+      }
+     ],
+     "solution": "def attach_region(customers, regions):\n    names = {r[\"region_id\"]: r[\"region_name\"] for r in regions}\n    return [{**c, \"region_name\": names.get(c[\"region_id\"])} for c in customers]",
+     "explain": "This is a hash join: build a lookup dict from the smaller table once, then probe it for every row of the bigger one. A nested loop over both lists compares every customer with every region, which is the difference between 20 thousand steps and 40 million. `{**c, \"region_name\": ...}` makes a copy with one extra key, so the caller's data stays untouched, and `.get()` returns `None` for a missing region, exactly like a LEFT JOIN."
+    },
+    {
+     "id": "d02-p06",
+     "type": "python",
+     "title": "Reconcile two id lists",
+     "topic": "set operations",
+     "brief": "Compare source and target ids after a load.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "After every load you compare the ids in the source with the ids that reached the target.\n\nWrite `compare_ids(source_ids, target_ids)` that returns a dict with three keys:\n\n- `\"missing\"`: ids in the source but not in the target, as a sorted list\n- `\"extra\"`: ids in the target but not in the source, as a sorted list\n- `\"common\"`: how many different ids are in both\n\nEither list may contain duplicates.\n\n```\ncompare_ids([1, 2, 3, 3], [2, 3, 4])  ->  {\"missing\": [1], \"extra\": [4], \"common\": 2}\n```",
+     "starter": "def compare_ids(source_ids, target_ids):\n    pass",
+     "hints": [
+      "Convert both lists with `set(...)`.",
+      "`a - b` gives the items only in `a`; `a & b` gives the items in both."
+     ],
+     "tests": [
+      {
+       "name": "typical mismatch",
+       "code": "expect(compare_ids([1, 2, 3, 3], [2, 3, 4]), {'missing': [1], 'extra': [4], 'common': 2}, 'compare_ids([1, 2, 3, 3], [2, 3, 4])')"
+      },
+      {
+       "name": "perfect load",
+       "code": "expect(compare_ids([5, 6, 7], [7, 6, 5]), {'missing': [], 'extra': [], 'common': 3}, 'compare_ids([5, 6, 7], [7, 6, 5])')"
+      },
+      {
+       "name": "nothing loaded",
+       "code": "expect(compare_ids([3, 1, 2], []), {'missing': [1, 2, 3], 'extra': [], 'common': 0}, 'compare_ids([3, 1, 2], [])')"
+      },
+      {
+       "name": "both empty",
+       "code": "expect(compare_ids([], []), {'missing': [], 'extra': [], 'common': 0}, 'compare_ids([], [])')"
+      }
+     ],
+     "solution": "def compare_ids(source_ids, target_ids):\n    source, target = set(source_ids), set(target_ids)\n    return {\n        \"missing\": sorted(source - target),\n        \"extra\": sorted(target - source),\n        \"common\": len(source & target),\n    }",
+     "explain": "Sets turn reconciliation into arithmetic: `-` is \"in the first but not the second\", `&` is \"in both\". The same three numbers are what you would get in SQL with `EXCEPT` and `INTERSECT`, and they are the first thing to check when a pipeline's row counts do not match."
+    },
+    {
+     "id": "d02-p07",
+     "type": "python",
+     "title": "Products by category",
+     "topic": "inverting a mapping",
+     "brief": "Turn a product-to-category mapping into category-to-products.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "You are given a dict that maps each product to its category:\n\n```\n{\"Phone A\": \"Electronics\", \"Kazan 8L\": \"Home\", \"Phone B\": \"Electronics\"}\n```\n\nWrite `products_by_category(product_to_category)` that returns the reverse: each category maps to the **alphabetically sorted list** of its products.\n\n```\n->  {\"Electronics\": [\"Phone A\", \"Phone B\"], \"Home\": [\"Kazan 8L\"]}\n```",
+     "starter": "def products_by_category(product_to_category):\n    pass",
+     "hints": [
+      "Loop over `product_to_category.items()` and group products under their category.",
+      "Sort every list before returning."
+     ],
+     "tests": [
+      {
+       "name": "two categories",
+       "code": "expect(products_by_category({'Phone A': 'Electronics', 'Kazan 8L': 'Home', 'Phone B': 'Electronics'}), {'Electronics': ['Phone A', 'Phone B'], 'Home': ['Kazan 8L']}, 'products_by_category(mapping)')"
+      },
+      {
+       "name": "product lists are sorted",
+       "code": "expect(products_by_category({'Zeta': 'X', 'Alpha': 'X', 'Mid': 'X'}), {'X': ['Alpha', 'Mid', 'Zeta']}, \"products_by_category({'Zeta': 'X', 'Alpha': 'X', 'Mid': 'X'})\")"
+      },
+      {
+       "name": "empty mapping",
+       "code": "expect(products_by_category({}), {}, 'products_by_category({})')"
+      }
+     ],
+     "solution": "def products_by_category(product_to_category):\n    result = {}\n    for product, category in product_to_category.items():\n        result.setdefault(category, []).append(product)\n    for products in result.values():\n        products.sort()\n    return result",
+     "explain": "`.items()` walks keys and values together. Sorting each list in place with `.sort()` is fine here, because the lists were created inside this function and nobody else holds them."
+    },
+    {
+     "id": "d02-p08",
+     "type": "python",
+     "title": "Rows to dicts",
+     "topic": "zip and enumerate",
+     "brief": "Convert header plus rows into dicts, rejecting rows of the wrong length.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "A CSV reader gives you a header and rows as plain lists:\n\n```\nheader = [\"id\", \"city\"]\nrows   = [[1, \"Tashkent\"], [2, \"Bukhara\"]]\n```\n\nWrite `rows_to_dicts(header, rows)` that returns `[{\"id\": 1, \"city\": \"Tashkent\"}, {\"id\": 2, \"city\": \"Bukhara\"}]`.\n\nA row with a different number of values than the header is broken data: raise `ValueError`, and put the **row number (counting from 1)** in the message so someone can find it in the file.",
+     "starter": "def rows_to_dicts(header, rows):\n    pass",
+     "hints": [
+      "`dict(zip(header, row))` builds one record.",
+      "`for number, row in enumerate(rows, start=1):` counts rows from 1.",
+      "Compare `len(row)` with `len(header)` before zipping."
+     ],
+     "tests": [
+      {
+       "name": "two good rows",
+       "code": "expect(rows_to_dicts(['id', 'city'], [[1, 'Tashkent'], [2, 'Bukhara']]), [{'id': 1, 'city': 'Tashkent'}, {'id': 2, 'city': 'Bukhara'}], 'rows_to_dicts(header, rows)')"
+      },
+      {
+       "name": "no rows",
+       "code": "expect(rows_to_dicts(['id'], []), [], \"rows_to_dicts(['id'], [])\")"
+      },
+      {
+       "name": "short row raises ValueError naming row 2",
+       "code": "try:\n    rows_to_dicts(['a', 'b'], [[1, 2], [3]])\nexcept ValueError as e:\n    expect_true('2' in str(e), 'the error message should mention row 2, but it was: ' + str(e))\nelse:\n    expect_true(False, 'a row that is too short must raise ValueError')"
+      },
+      {
+       "name": "long row raises ValueError naming row 1",
+       "code": "try:\n    rows_to_dicts(['a'], [[1, 2]])\nexcept ValueError as e:\n    expect_true('1' in str(e), 'the error message should mention row 1, but it was: ' + str(e))\nelse:\n    expect_true(False, 'a row that is too long must raise ValueError')"
+      }
+     ],
+     "solution": "def rows_to_dicts(header, rows):\n    result = []\n    for number, row in enumerate(rows, start=1):\n        if len(row) != len(header):\n            raise ValueError(f\"row {number} has {len(row)} values, expected {len(header)}\")\n        result.append(dict(zip(header, row)))\n    return result",
+     "explain": "`zip` pairs the header with the values, and `dict()` turns the pairs into a record. `zip` stops quietly at the shorter input, so without the length check a short row would produce a dict with missing keys and the problem would surface much later. An error message that names the row saves somebody an hour."
+    },
+    {
+     "id": "d02-p09",
+     "type": "python",
+     "title": "Latest record per key",
+     "topic": "deduplication with a dict",
+     "brief": "Keep only the most recent version of each record.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "A change feed delivers several versions of the same record. Only the latest one matters.\n\nEach record is a dict with at least `\"id\"` and `\"updated_at\"` (ISO text such as `\"2026-03-14T10:05:00\"`).\n\nWrite `latest_per_key(records)`:\n\n- keep, for every `id`, the record with the greatest `updated_at`\n- when two versions share the same `updated_at`, the one that comes **later in the list** wins\n- return the kept records **sorted by `id`**\n\nISO date-time strings sort correctly as plain text.",
+     "starter": "def latest_per_key(records):\n    pass",
+     "hints": [
+      "Keep a dict `id -> best record so far`.",
+      "Replace the stored record when the new `updated_at` is greater than or equal to the stored one.",
+      "`sorted(latest)` gives the ids in order."
+     ],
+     "tests": [
+      {
+       "name": "keeps the newest version",
+       "code": "recs = [{'id': 2, 'updated_at': '2026-03-14T10:00:00', 'status': 'new'}, {'id': 1, 'updated_at': '2026-03-14T09:00:00', 'status': 'new'}, {'id': 2, 'updated_at': '2026-03-14T12:00:00', 'status': 'paid'}]\nexpect(latest_per_key(recs), [{'id': 1, 'updated_at': '2026-03-14T09:00:00', 'status': 'new'}, {'id': 2, 'updated_at': '2026-03-14T12:00:00', 'status': 'paid'}], 'latest_per_key(records)')"
+      },
+      {
+       "name": "an older version arriving later is ignored",
+       "code": "recs = [{'id': 1, 'updated_at': '2026-03-15T00:00:00', 'v': 'b'}, {'id': 1, 'updated_at': '2026-03-14T00:00:00', 'v': 'a'}]\nexpect(latest_per_key(recs), [{'id': 1, 'updated_at': '2026-03-15T00:00:00', 'v': 'b'}], 'latest_per_key(records)')"
+      },
+      {
+       "name": "same timestamp: the later one in the list wins",
+       "code": "recs = [{'id': 1, 'updated_at': '2026-03-14T00:00:00', 'v': 'first'}, {'id': 1, 'updated_at': '2026-03-14T00:00:00', 'v': 'second'}]\nexpect(latest_per_key(recs), [{'id': 1, 'updated_at': '2026-03-14T00:00:00', 'v': 'second'}], 'latest_per_key(records)')"
+      },
+      {
+       "name": "result is sorted by id",
+       "code": "recs = [{'id': 30, 'updated_at': 'a'}, {'id': 4, 'updated_at': 'a'}, {'id': 12, 'updated_at': 'a'}]\nexpect([r['id'] for r in latest_per_key(recs)], [4, 12, 30], 'ids in the result')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(latest_per_key([]), [], 'latest_per_key([])')"
+      }
+     ],
+     "solution": "def latest_per_key(records):\n    latest = {}\n    for record in records:\n        current = latest.get(record[\"id\"])\n        if current is None or record[\"updated_at\"] >= current[\"updated_at\"]:\n            latest[record[\"id\"]] = record\n    return [latest[key] for key in sorted(latest)]",
+     "explain": "One dict keyed by id holds the best version seen so far; each new record either replaces it or is dropped. `>=` instead of `>` is what makes the later record win a tie. You will write this exact logic again in SQL on day 5 with `ROW_NUMBER()`."
+    },
+    {
+     "id": "d02-p10",
+     "type": "python",
+     "title": "Flatten nested orders",
+     "topic": "nested data, nested loops",
+     "brief": "Turn nested order documents into flat rows for a table.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "An API returns orders as nested documents:\n\n```\n{\"order_id\": 1,\n \"customer\": {\"id\": 7, \"name\": \"Aziz\"},\n \"items\": [{\"sku\": \"A\", \"qty\": 2, \"price\": 100.0},\n           {\"sku\": \"B\", \"qty\": 1, \"price\": 50.0}]}\n```\n\nA table needs flat rows. Write `flatten(orders)` that returns **one dict per item**:\n\n```\n{\"order_id\": 1, \"customer_id\": 7, \"sku\": \"A\", \"qty\": 2, \"line_total\": 200.0}\n```\n\n`line_total` is `qty * price`. Keep the order of orders and of items. An order without items produces no rows.",
+     "starter": "def flatten(orders):\n    pass",
+     "hints": [
+      "An outer loop over orders, an inner loop over `order['items']`.",
+      "`order['customer']['id']` reaches into the nested dict."
+     ],
+     "tests": [
+      {
+       "name": "one order with two items",
+       "code": "orders = [{'order_id': 1, 'customer': {'id': 7, 'name': 'Aziz'}, 'items': [{'sku': 'A', 'qty': 2, 'price': 100.0}, {'sku': 'B', 'qty': 1, 'price': 50.0}]}]\nexpect(flatten(orders), [{'order_id': 1, 'customer_id': 7, 'sku': 'A', 'qty': 2, 'line_total': 200.0}, {'order_id': 1, 'customer_id': 7, 'sku': 'B', 'qty': 1, 'line_total': 50.0}], 'flatten(orders)')"
+      },
+      {
+       "name": "an order without items gives no rows",
+       "code": "orders = [{'order_id': 1, 'customer': {'id': 7, 'name': 'Aziz'}, 'items': []}, {'order_id': 2, 'customer': {'id': 8, 'name': 'Lola'}, 'items': [{'sku': 'C', 'qty': 3, 'price': 10.0}]}]\nexpect(flatten(orders), [{'order_id': 2, 'customer_id': 8, 'sku': 'C', 'qty': 3, 'line_total': 30.0}], 'flatten(orders)')"
+      },
+      {
+       "name": "no orders",
+       "code": "expect(flatten([]), [], 'flatten([])')"
+      },
+      {
+       "name": "rows have exactly the five keys",
+       "code": "orders = [{'order_id': 5, 'customer': {'id': 1, 'name': 'X'}, 'items': [{'sku': 'Z', 'qty': 1, 'price': 2.5}]}]\nexpect(sorted(flatten(orders)[0].keys()), ['customer_id', 'line_total', 'order_id', 'qty', 'sku'], 'keys of a flattened row')"
+      }
+     ],
+     "solution": "def flatten(orders):\n    rows = []\n    for order in orders:\n        for item in order[\"items\"]:\n            rows.append({\n                \"order_id\": order[\"order_id\"],\n                \"customer_id\": order[\"customer\"][\"id\"],\n                \"sku\": item[\"sku\"],\n                \"qty\": item[\"qty\"],\n                \"line_total\": item[\"qty\"] * item[\"price\"],\n            })\n    return rows",
+     "explain": "Flattening changes the grain from one row per order to one row per item, and the parent's fields are repeated on every child row. It is the Python twin of joining orders to order_items. Chained brackets (`order[\"customer\"][\"id\"]`) walk down the nesting one level at a time."
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d02-b01",
+     "type": "sql",
+     "title": "Zone report for the CFO",
+     "topic": "multi-table join with distinct and conditional counts",
+     "brief": "2025 delivered sales per macro zone: orders, customers, revenue, AOV and promo share.",
+     "minutes": 17,
+     "level": 3,
+     "ticket": "The CFO wants one table for the board: how did each part of the country perform in 2025?\n\nUse **delivered** orders placed **in 2025**. Group by the **macro zone of the delivery region**:\n\n- `macro_zone`\n- `orders`: number of orders\n- `customers`: number of different customers\n- `revenue`: sum of line totals (no delivery fees)\n- `avg_order_value`: revenue divided by orders, rounded to 0 decimals\n- `promo_share_pct`: percentage of orders that used a promo code, rounded to 1 decimal\n\nHighest revenue first.\n\nMind the grain: after joining to order items, each order is repeated once per item.",
+     "starter": "-- Your query",
+     "hints": [
+      "Three tables: orders, order_items (for revenue) and regions (for the macro zone).",
+      "Orders and customers: `COUNT(DISTINCT o.order_id)`, `COUNT(DISTINCT o.customer_id)`.",
+      "Promo orders: `COUNT(DISTINCT CASE WHEN o.promo_code IS NOT NULL THEN o.order_id END)`. Multiply by `100.0` before dividing."
+     ],
+     "solution": "SELECT r.macro_zone,\n       COUNT(DISTINCT o.order_id) AS orders,\n       COUNT(DISTINCT o.customer_id) AS customers,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue,\n       ROUND(SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) / COUNT(DISTINCT o.order_id), 0) AS avg_order_value,\n       ROUND(100.0 * COUNT(DISTINCT CASE WHEN o.promo_code IS NOT NULL THEN o.order_id END) / COUNT(DISTINCT o.order_id), 1) AS promo_share_pct\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nJOIN core.regions AS r ON r.region_id = o.delivery_region_id\nWHERE o.status = 'delivered'\n  AND o.order_date >= '20250101'\n  AND o.order_date <  '20260101'\nGROUP BY r.macro_zone\nORDER BY revenue DESC;",
+     "explain": "Everything about orders is counted with `DISTINCT`, because the item join repeats each order. The promo share uses a `CASE` without `ELSE`: orders without a promo code become NULL, and `COUNT(DISTINCT ...)` ignores NULL, so only promo orders are counted. Revenue is the one measure that should be summed over item rows.",
+     "pg": "Same structure. PostgreSQL offers `COUNT(DISTINCT o.order_id) FILTER (WHERE o.promo_code IS NOT NULL)` for the promo count.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d02-b02",
+     "type": "python",
+     "title": "A small GROUP BY engine",
+     "topic": "grouping, aggregates, sorting",
+     "brief": "Group rows by a key and compute count, sum, average, minimum and maximum.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "Build what `GROUP BY` does, in Python.\n\nWrite `summarize(rows, key, value)`:\n\n- `rows` is a list of dicts\n- group the rows by `row[key]`\n- skip rows where `row[value]` is `None`\n- return one dict per group: `{\"key\": ..., \"count\": ..., \"sum\": ..., \"avg\": ..., \"min\": ..., \"max\": ...}`\n- `avg` is rounded to 2 decimals\n- sort the groups by `sum` descending, then by `key` ascending\n\n```\nrows = [{\"region\": \"Tashkent\", \"amount\": 100}, {\"region\": \"Samarkand\", \"amount\": 300},\n        {\"region\": \"Tashkent\", \"amount\": 250}, {\"region\": \"Bukhara\", \"amount\": None}]\nsummarize(rows, \"region\", \"amount\")\n->  [{\"key\": \"Tashkent\", \"count\": 2, \"sum\": 350, \"avg\": 175.0, \"min\": 100, \"max\": 250},\n     {\"key\": \"Samarkand\", \"count\": 1, \"sum\": 300, \"avg\": 300.0, \"min\": 300, \"max\": 300}]\n```\n\nA group whose values are all `None` does not appear in the result.",
+     "starter": "def summarize(rows, key, value):\n    pass",
+     "hints": [
+      "Phase 1: build a dict `group key -> list of values`, skipping None.",
+      "Phase 2: turn every list into a result dict with `len`, `sum`, `min`, `max`.",
+      "Sort with `key=lambda g: (-g['sum'], g['key'])`."
+     ],
+     "tests": [
+      {
+       "name": "example from the ticket",
+       "code": "rows = [{'region': 'Tashkent', 'amount': 100}, {'region': 'Samarkand', 'amount': 300}, {'region': 'Tashkent', 'amount': 250}, {'region': 'Bukhara', 'amount': None}]\nexpect(summarize(rows, 'region', 'amount'), [{'key': 'Tashkent', 'count': 2, 'sum': 350, 'avg': 175.0, 'min': 100, 'max': 250}, {'key': 'Samarkand', 'count': 1, 'sum': 300, 'avg': 300.0, 'min': 300, 'max': 300}], \"summarize(rows, 'region', 'amount')\")"
+      },
+      {
+       "name": "equal sums are ordered by key",
+       "code": "rows = [{'k': 'b', 'v': 5}, {'k': 'a', 'v': 2}, {'k': 'a', 'v': 3}]\nexpect([g['key'] for g in summarize(rows, 'k', 'v')], ['a', 'b'], 'order of groups with equal sums')"
+      },
+      {
+       "name": "average is rounded to two decimals",
+       "code": "rows = [{'k': 'x', 'v': 1}, {'k': 'x', 'v': 2}, {'k': 'x', 'v': 2}]\nexpect(summarize(rows, 'k', 'v')[0]['avg'], 1.67, 'avg of 1, 2, 2')"
+      },
+      {
+       "name": "None values are skipped inside a group",
+       "code": "rows = [{'k': 'x', 'v': None}, {'k': 'x', 'v': 4}]\nexpect(summarize(rows, 'k', 'v'), [{'key': 'x', 'count': 1, 'sum': 4, 'avg': 4.0, 'min': 4, 'max': 4}], 'group with one None and one value')"
+      },
+      {
+       "name": "works with other column names",
+       "code": "rows = [{'method': 'card', 'paid': 10.5}, {'method': 'cash', 'paid': 20.0}, {'method': 'card', 'paid': 0.5}]\nexpect(summarize(rows, 'method', 'paid'), [{'key': 'cash', 'count': 1, 'sum': 20.0, 'avg': 20.0, 'min': 20.0, 'max': 20.0}, {'key': 'card', 'count': 2, 'sum': 11.0, 'avg': 5.5, 'min': 0.5, 'max': 10.5}], \"summarize(rows, 'method', 'paid')\")"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(summarize([], 'k', 'v'), [], \"summarize([], 'k', 'v')\")"
+      }
+     ],
+     "solution": "def summarize(rows, key, value):\n    groups = {}\n    for row in rows:\n        if row[value] is None:\n            continue\n        groups.setdefault(row[key], []).append(row[value])\n    result = []\n    for group_key, values in groups.items():\n        total = sum(values)\n        result.append({\n            \"key\": group_key,\n            \"count\": len(values),\n            \"sum\": total,\n            \"avg\": round(total / len(values), 2),\n            \"min\": min(values),\n            \"max\": max(values),\n        })\n    result.sort(key=lambda g: (-g[\"sum\"], g[\"key\"]))\n    return result",
+     "explain": "Two phases, the same two a database runs: first partition the rows into groups, then reduce each group to one row. Skipping `None` before grouping gives the SQL behaviour for free: aggregates ignore NULL, and a group with no values left never appears. The sort key uses the same negate-for-descending trick as the top spenders task."
+    }
+   ]
+  }
+ ]
+}
