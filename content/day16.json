@@ -1,0 +1,607 @@
+{
+ "id": "d16",
+ "title": "Performance tuning",
+ "intro": "A middle engineer does not only find the right answer, but finds it before the coffee gets cold. Today you measure, read plans, and rewrite slow things until they fly.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: from minutes to milliseconds",
+   "cheat": "**A routine for slow queries**\n\n1. Measure: actual plan (Ctrl+M), `SET STATISTICS IO, TIME ON`. Write the numbers down.\n2. Find the most expensive part: the thickest arrows, scans of big tables, lookups with many rows.\n3. Compare **estimated** with **actual** rows. A factor of 10 or more means: the optimizer planned for a different situation.\n4. Change one thing. Measure again.\n\n| symptom | usual cause | cure |\n|---|---|---|\n| scan although few rows match | function on the column, wrong data type, no index | SARGable condition, index |\n| Key Lookup with thousands of rows | index does not cover the query | `INCLUDE` the missing columns |\n| same procedure fast, then slow | parameter sniffing | `OPTION (RECOMPILE)`, better index, dynamic SQL |\n| estimate far off | old statistics, table variables, complex conditions | `UPDATE STATISTICS`, temp table |\n| warning on Sort or Hash Match | spill to tempdb | fewer rows and columns, better estimate |\n| the same table read many times | a subquery for every number | one pass with conditional aggregation |\n\n```\nCREATE INDEX ix ON t (status, order_date DESC) INCLUDE (customer_id);   -- filter, sort order, output\nSELECT ... OPTION (RECOMPILE);                                           -- a new plan for these values\n```\n\n- Big changes in small batches: `DELETE TOP (5000) ...` in a loop keeps locks and the log small.\n- Order in an index: equality columns, then the range or sort column, then `INCLUDE`.",
+   "tasks": [
+    {
+     "id": "d16-s01",
+     "type": "sql",
+     "title": "An index without a sort",
+     "topic": "index for WHERE plus ORDER BY",
+     "brief": "Design an index that filters and delivers the order.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "The operations screen refreshes this query every five seconds:\n\n```\nSELECT TOP (50) order_id, customer_id, order_date\nFROM lab.orders_copy\nWHERE status = 'processing'\nORDER BY order_date DESC;\n```\n\nCreate **one** nonclustered index so that the server can jump to the status, read the first 50 rows in the right order and stop, without a sort and without a lookup.\n\nDefine the sort direction of the date in the index the same way as in the query. Remember that `order_id` is in the index anyway.",
+     "starter": "-- one CREATE INDEX statement",
+     "hints": [
+      "Which column is compared with `=`? It comes first.",
+      "`(status, order_date DESC)`, and the remaining output column goes into INCLUDE."
+     ],
+     "solution": "CREATE NONCLUSTERED INDEX ix_orders_copy_status_date\n    ON lab.orders_copy (status, order_date DESC)\n    INCLUDE (customer_id);",
+     "explain": "First the column with `=`, then the sort column: inside one status the rows are already in date order. The plan shows an Index Seek and a Top, no Sort. SQL Server can also read an index backwards, so the direction matters only when several columns are sorted in different directions; writing it down documents the purpose.",
+     "pg": "`CREATE INDEX ... ON orders_copy (status, order_date DESC) INCLUDE (customer_id, order_id);`",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT c.name AS column_name,\n       CASE WHEN ic.is_included_column = 1 THEN 'include' ELSE 'key ' + CAST(ic.key_ordinal AS VARCHAR(3)) + CASE WHEN ic.is_descending_key = 1 THEN ' desc' ELSE ' asc' END END AS role\nFROM sys.indexes AS i\nJOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id\nJOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id\nWHERE i.object_id = OBJECT_ID('lab.orders_copy')\n  AND i.type_desc = 'NONCLUSTERED'\n  AND c.name <> 'order_id'\nORDER BY role, column_name;",
+      "setup": "DROP TABLE IF EXISTS lab.orders_copy;\nSELECT order_id, customer_id, order_date, status, delivery_region_id, delivery_fee INTO lab.orders_copy FROM market.orders;\nALTER TABLE lab.orders_copy ADD CONSTRAINT pk_orders_copy PRIMARY KEY CLUSTERED (order_id);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d16-s02",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Five trips to the same shop",
+     "topic": "one pass instead of many subqueries",
+     "brief": "Rewrite a report that reads the table five times.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "The query is right, but every number starts its own read of `market.orders`. Rewrite it so that `market.orders` is mentioned **only once**. Same columns, same rows, same order.",
+     "starter": "SELECT r.region_name,\n       (SELECT COUNT(*) FROM market.orders AS o WHERE o.delivery_region_id = r.region_id AND o.order_date >= '20260101') AS orders,\n       (SELECT COUNT(*) FROM market.orders AS o WHERE o.delivery_region_id = r.region_id AND o.order_date >= '20260101' AND o.status = 'delivered') AS delivered,\n       (SELECT COUNT(*) FROM market.orders AS o WHERE o.delivery_region_id = r.region_id AND o.order_date >= '20260101' AND o.status = 'cancelled') AS cancelled,\n       (SELECT MAX(o.order_date) FROM market.orders AS o WHERE o.delivery_region_id = r.region_id AND o.order_date >= '20260101') AS last_order,\n       (SELECT ISNULL(SUM(o.delivery_fee), 0) FROM market.orders AS o WHERE o.delivery_region_id = r.region_id AND o.order_date >= '20260101') AS fees\nFROM core.regions AS r\nORDER BY r.region_name;",
+     "hints": [
+      "All five subqueries use the same filter. That calls for one join.",
+      "Each subquery becomes one aggregate, with a CASE where it had an extra condition.",
+      "Keep regions without orders: LEFT JOIN, condition in ON."
+     ],
+     "solution": "SELECT r.region_name,\n       COUNT(o.order_id) AS orders,\n       SUM(CASE WHEN o.status = 'delivered' THEN 1 ELSE 0 END) AS delivered,\n       SUM(CASE WHEN o.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,\n       MAX(o.order_date) AS last_order,\n       ISNULL(SUM(o.delivery_fee), 0) AS fees\nFROM core.regions AS r\nLEFT JOIN market.orders AS o\n       ON o.delivery_region_id = r.region_id\n      AND o.order_date >= '20260101'\nGROUP BY r.region_id, r.region_name\nORDER BY r.region_name;",
+     "explain": "Five subqueries for 14 regions mean up to 70 passes over the orders. One LEFT JOIN with conditional aggregation reads the table once. The date condition belongs in ON, so that a region without orders in 2026 still shows zeros. This rewrite is the most common big win in old reports.",
+     "pg": "`COUNT(*) FILTER (WHERE o.status = 'delivered')`",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "market\\s*\\.\\s*orders\\b[\\s\\S]*market\\s*\\.\\s*orders\\b",
+        "need": false,
+        "msg": "The numbers are right, but market.orders still appears more than once."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d16-s03",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The triangular join",
+     "topic": "running total: self join versus window",
+     "brief": "Replace a quadratic running total.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "This running total of delivery fees comes from the year 2004. For every day it adds up all days before it, so the work grows with the **square** of the number of days.\n\nRewrite it with a window function. Same result: `d`, `fees`, `running_fees`, sorted by `d`.",
+     "starter": "WITH days AS (\n    SELECT CAST(order_date AS DATE) AS d, SUM(delivery_fee) AS fees\n    FROM market.orders\n    WHERE order_date >= '20260401'\n      AND order_date <  '20260701'\n    GROUP BY CAST(order_date AS DATE)\n)\nSELECT a.d, a.fees, SUM(b.fees) AS running_fees\nFROM days AS a\nJOIN days AS b ON b.d <= a.d\nGROUP BY a.d, a.fees\nORDER BY a.d;",
+     "hints": [
+      "The CTE can stay.",
+      "`SUM(fees) OVER (ORDER BY d ROWS UNBOUNDED PRECEDING)`"
+     ],
+     "solution": "WITH days AS (\n    SELECT CAST(order_date AS DATE) AS d, SUM(delivery_fee) AS fees\n    FROM market.orders\n    WHERE order_date >= '20260401'\n      AND order_date <  '20260701'\n    GROUP BY CAST(order_date AS DATE)\n)\nSELECT d, fees,\n       SUM(fees) OVER (ORDER BY d ROWS UNBOUNDED PRECEDING) AS running_fees\nFROM days\nORDER BY d;",
+     "explain": "The join `b.d <= a.d` produces n·(n+1)/2 rows: 4,000 for 90 days, but 5 million for 3,200 days. The window function goes through the sorted rows once. When you see `<=` between two copies of the same table, think of a window.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\bOVER\\s*\\(",
+        "need": true,
+        "msg": "The numbers are right. Now use a window function instead of the self join."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d16-l01",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: fast on Monday, slow on Tuesday",
+     "topic": "parameter sniffing",
+     "minutes": 16,
+     "ticket": "The most famous performance riddle of SQL Server, in **SSMS**. Switch on the actual plan (Ctrl+M).\n\n**1. Prepare.** Half of all visits belong to customer 1, a robot:\n\n```\nDROP TABLE IF EXISTS lab.visits;\nSELECT event_id, CASE WHEN event_id % 2 = 0 THEN 1 ELSE customer_id END AS customer_id, event_time, amount\nINTO lab.visits FROM perf.events;\nALTER TABLE lab.visits ADD CONSTRAINT pk_visits PRIMARY KEY CLUSTERED (event_id);\nCREATE INDEX ix_visits_customer ON lab.visits (customer_id);\nGO\nCREATE OR ALTER PROCEDURE lab.get_visits @customer_id INT AS\n    SELECT event_id, event_time, amount FROM lab.visits WHERE customer_id = @customer_id;\nGO\nSET STATISTICS IO ON;\n```\n\nSQL Server 2022 and later can soften the effect. Switch that off for the lab:\n\n```\nALTER DATABASE SCOPED CONFIGURATION SET PARAMETER_SENSITIVE_PLAN_OPTIMIZATION = OFF;\n```\n\n**2.** A normal customer first, then the robot. Compare the plans and the logical reads:\n\n```\nEXEC lab.get_visits 501;\nEXEC lab.get_visits 1;\n```\n\n**3.** The robot again, with a fresh plan:\n\n```\nEXEC lab.get_visits 1 WITH RECOMPILE;\n```\n\n**4. Clean up:**\n\n```\nALTER DATABASE SCOPED CONFIGURATION SET PARAMETER_SENSITIVE_PLAN_OPTIMIZATION = ON;\nDROP PROCEDURE lab.get_visits;\nDROP TABLE lab.visits;\n```",
+     "questions": [
+      {
+       "prompt": "How many rows does customer 501 get?",
+       "type": "value",
+       "accept": [
+        "133"
+       ],
+       "explain": "A tiny part of 200,000 rows, so seek plus lookup is the right plan."
+      },
+      {
+       "prompt": "Which plan is used for customer 1 in step 2?",
+       "type": "choice",
+       "options": [
+        "The same as for 501: Index Seek with Key Lookups",
+        "A Clustered Index Scan",
+        "An Index Seek without lookups"
+       ],
+       "answer": 0,
+       "explain": "The first call created the plan, tailored to the value 501, and it was kept in the plan cache. The robot inherits it."
+      },
+      {
+       "prompt": "What do the logical reads for customer 1 show?",
+       "type": "choice",
+       "options": [
+        "Hundreds of thousands with the cached plan, below two thousand after RECOMPILE",
+        "The same in both cases",
+        "RECOMPILE needs more"
+       ],
+       "answer": 0,
+       "explain": "About 100,000 lookups with several page reads each, although the whole table has little more than a thousand pages."
+      },
+      {
+       "prompt": "Which statement about parameter sniffing is true?",
+       "type": "choice",
+       "options": [
+        "Sniffing is normally useful; it hurts when the values are distributed very unevenly",
+        "It is a bug that should always be switched off",
+        "It only happens with ad-hoc queries"
+       ],
+       "answer": 0,
+       "explain": "Plans tailored to real values are usually good. Trouble starts when one value stands for 100 rows and another for 100,000."
+      },
+      {
+       "prompt": "Which cure makes **both** calls fast without recompiling?",
+       "type": "choice",
+       "options": [
+        "A covering index: `(customer_id) INCLUDE (event_time, amount)`",
+        "Dropping the index",
+        "`WITH (NOLOCK)`"
+       ],
+       "answer": 0,
+       "explain": "Without lookups, the seek is right for 133 rows as well as for 100,000. A good index often makes the whole question disappear."
+      }
+     ]
+    },
+    {
+     "id": "d16-s04",
+     "type": "sql",
+     "title": "Search with optional filters",
+     "topic": "dynamic SQL, optional parameters",
+     "brief": "A search procedure that builds only the conditions it needs.",
+     "minutes": 13,
+     "level": 3,
+     "drill": true,
+     "ticket": "A search screen has optional filters. The usual \"catch-all\" condition `(@status IS NULL OR status = @status)` gives one plan for all cases, and it is bad for most of them.\n\nCreate **`lab.search_orders`** with the parameters `@customer_id INT = NULL`, `@status VARCHAR(20) = NULL`, `@from DATE = NULL`. Build the SQL text **dynamically**: only filters that are given appear in it. The values are passed as **parameters** with `sys.sp_executesql`.\n\nIt returns the 50 newest matching orders: `order_id`, `customer_id`, `order_date`, `status`, sorted by `order_date` and `order_id`, both descending.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.search_orders\n    @customer_id INT = NULL,\n    @status VARCHAR(20) = NULL,\n    @from DATE = NULL\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Start with the fixed part of the SELECT and `WHERE 1 = 1`.",
+      "`IF @status IS NOT NULL SET @sql += N' AND status = @status';`",
+      "The parameter list of `sp_executesql` can always contain all three."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.search_orders\n    @customer_id INT = NULL,\n    @status VARCHAR(20) = NULL,\n    @from DATE = NULL\nAS\nBEGIN\n    SET NOCOUNT ON;\n    DECLARE @sql NVARCHAR(MAX) = N'\n        SELECT TOP (50) order_id, customer_id, order_date, status\n        FROM market.orders\n        WHERE 1 = 1';\n\n    IF @customer_id IS NOT NULL SET @sql += N' AND customer_id = @customer_id';\n    IF @status IS NOT NULL      SET @sql += N' AND status = @status';\n    IF @from IS NOT NULL        SET @sql += N' AND order_date >= @from';\n\n    SET @sql += N' ORDER BY order_date DESC, order_id DESC;';\n\n    EXEC sys.sp_executesql @sql,\n         N'@customer_id INT, @status VARCHAR(20), @from DATE',\n         @customer_id = @customer_id, @status = @status, @from = @from;\nEND;",
+     "explain": "Each combination of filters gets its own text and therefore its own plan, which is then reused. `WHERE 1 = 1` only makes it easy to append conditions with AND. All parameters may always be passed, even if the text does not use them. The simpler alternative for rarely used searches is the catch-all query with `OPTION (RECOMPILE)`.",
+     "pg": "In PL/pgSQL: `EXECUTE sql USING p_customer_id, p_status, p_from;`",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #r (call_no INT NOT NULL DEFAULT 1, order_id INT, customer_id INT, order_date DATETIME2(0), status VARCHAR(20));\nINSERT INTO #r (order_id, customer_id, order_date, status) EXEC lab.search_orders @customer_id = 500;\nUPDATE #r SET call_no = 10 WHERE call_no = 1;\nINSERT INTO #r (order_id, customer_id, order_date, status) EXEC lab.search_orders @status = 'returned', @from = '20260501';\nUPDATE #r SET call_no = 20 WHERE call_no = 1;\nINSERT INTO #r (order_id, customer_id, order_date, status) EXEC lab.search_orders;\nUPDATE #r SET call_no = 30 WHERE call_no = 1;\nINSERT INTO #r (order_id, customer_id, order_date, status) EXEC lab.search_orders 1131, 'cancelled', '20260101';\nSELECT call_no, COUNT(*) AS rows_found, MIN(order_id) AS min_id, MAX(order_id) AS max_id, COUNT(DISTINCT status) AS statuses, COUNT(DISTINCT customer_id) AS customers\nFROM #r GROUP BY call_no ORDER BY call_no;",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "sp_executesql",
+        "need": true,
+        "msg": "Use sys.sp_executesql with parameters."
+       },
+       {
+        "re": "IS\\s+NULL\\s+OR\\b",
+        "need": false,
+        "msg": "Build the conditions dynamically instead of using the catch-all form (@x IS NULL OR ...)."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d16-s05",
+     "type": "sql",
+     "title": "Clean up without stopping the shop",
+     "topic": "batched DELETE in a loop",
+     "brief": "Delete many rows in small steps.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#events` contains 20,000 rows. All rows with `event_time` before `2025-07-01` must go. In production this table is busy, and one huge DELETE would lock it and fill the log.\n\nWrite a script that deletes in steps of **at most 1,000 rows** until nothing is left to delete. After each step that deleted something, write a row into `#steps (step_no INT, rows_deleted INT)`, numbered 1, 2, 3 ...",
+     "starter": "-- delete in steps of 1000",
+     "hints": [
+      "`DELETE TOP (1000) FROM #events WHERE ...`",
+      "Save `@@ROWCOUNT` in a variable directly after the DELETE.",
+      "Loop while the last step deleted something."
+     ],
+     "solution": "DECLARE @step INT = 0, @rows INT = 1;\n\nWHILE @rows > 0\nBEGIN\n    DELETE TOP (1000) FROM #events\n    WHERE event_time < '20250701';\n\n    SET @rows = @@ROWCOUNT;\n\n    IF @rows > 0\n    BEGIN\n        SET @step += 1;\n        INSERT INTO #steps (step_no, rows_deleted) VALUES (@step, @rows);\n    END;\nEND;",
+     "explain": "Each DELETE is its own short transaction: locks are released, other sessions get their turn, the log can be reused. `@@ROWCOUNT` must be saved immediately, because the IF and the INSERT change it. Without an index on `event_time`, every step scans the table again, so check that first. For very large tables, partitioning lets you remove a month in a moment (day 19).",
+     "pg": "PostgreSQL has no `DELETE ... LIMIT`; use `DELETE FROM events WHERE ctid IN (SELECT ctid FROM events WHERE ... LIMIT 1000)`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT 'rows left' AS what, COUNT(*) AS n FROM #events\nUNION ALL SELECT 'old rows left', COUNT(*) FROM #events WHERE event_time < '20250701'\nUNION ALL SELECT 'rows deleted', ISNULL(SUM(rows_deleted), 0) FROM #steps\nUNION ALL SELECT 'steps', COUNT(*) FROM #steps\nUNION ALL SELECT 'largest step', ISNULL(MAX(rows_deleted), 0) FROM #steps\nUNION ALL SELECT 'last step number', ISNULL(MAX(step_no), 0) FROM #steps\nORDER BY what;",
+      "setup": "SELECT event_id, event_time, event_type INTO #events FROM perf.events WHERE event_id <= 20000;\nCREATE TABLE #steps (step_no INT NOT NULL, rows_deleted INT NOT NULL);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d16-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Which index would you build?",
+     "topic": "index design",
+     "minutes": 5,
+     "ticket": "Four queries, one question each: what helps most? The table `payments` has 50 million rows and a clustered key on `payment_id`.",
+     "questions": [
+      {
+       "prompt": "`WHERE order_id = 77` returns 1 or 2 rows; the query selects all columns.",
+       "type": "choice",
+       "options": [
+        "Index on (order_id); the lookups for two rows do not matter",
+        "Covering index with all columns",
+        "No index, a scan is fine"
+       ],
+       "answer": 0,
+       "explain": "Two key lookups cost nothing. Including all columns would double the size of the table for no gain."
+      },
+      {
+       "prompt": "`WHERE status = 'success'` matches 95% of the rows; the query sums `amount` per month.",
+       "type": "choice",
+       "options": [
+        "No normal index helps; a columnstore index or a summary table does",
+        "Index on (status)",
+        "Index on (status, payment_id)"
+       ],
+       "answer": 0,
+       "explain": "When nearly everything is read, seeks are useless. Columnstore reads only the needed columns, compressed; a summary table avoids the work altogether."
+      },
+      {
+       "prompt": "`WHERE status = 'pending'` matches 0.1% and runs every second.",
+       "type": "choice",
+       "options": [
+        "Filtered index on (paid_at) WHERE status = 'pending'",
+        "Index on every column",
+        "Partition the table by status"
+       ],
+       "answer": 0,
+       "explain": "A filtered index contains only the few pending rows: tiny, cheap to maintain, perfect for work queues."
+      },
+      {
+       "prompt": "`WHERE method = 'card' AND paid_at >= '20260601'`: which key order?",
+       "type": "choice",
+       "options": [
+        "(method, paid_at)",
+        "(paid_at, method)",
+        "The order does not matter"
+       ],
+       "answer": 0,
+       "explain": "Equality first, range second. After a range column, the following key columns can no longer narrow the seek."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: measure, then improve",
+   "cheat": "```\nimport time, cProfile\nstart = time.perf_counter(); work(); print(time.perf_counter() - start)\ncProfile.run(\"work()\", sort=\"cumtime\")              # which function takes the time?\n\nfor chunk in pd.read_csv(\"big.csv\", chunksize=100_000, usecols=[\"day\", \"amount\"]):   # piece by piece\n    totals = totals.add(chunk.groupby(\"day\")[\"amount\"].sum(), fill_value=0)\n\ndf[\"status\"] = df[\"status\"].astype(\"category\")        # few different texts: much less memory\ndf[\"qty\"] = pd.to_numeric(df[\"qty\"], downcast=\"integer\")\ndf.memory_usage(deep=True).sum()\n\npd.merge_asof(sales, rates, on=\"day\", by=\"currency\")  # the last rate at or before each sale; both sorted by \"day\"\n```\n\n**First measure, then improve.** Typical gains, from large to small:\n\n1. a better algorithm: dict instead of nested loops, one pass instead of many\n2. less data: only the needed rows and columns, filter in the database\n3. column operations instead of `iterrows` and `apply`\n4. smaller data types\n5. only then: more processes or a bigger machine",
+   "tasks": [
+    {
+     "id": "d16-p01",
+     "type": "python",
+     "title": "A stopwatch you can test",
+     "topic": "context manager, dependency injection",
+     "brief": "Measure named steps with an injectable clock.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Write a class `Stopwatch(clock=time.perf_counter)` that measures the steps of a pipeline:\n\n```\nwatch = Stopwatch()\nwith watch.step(\"extract\"): ...\nwith watch.step(\"load\"): ...\nwatch.report()   ->  [(\"load\", 8.2, 80.4), (\"extract\", 2.0, 19.6)]\n```\n\n- `step(name)` is a context manager; the same name can be used several times, and its times are added up\n- the time counts even if the block raises an exception (which goes on)\n- `report()`: tuples `(name, seconds, percent of the total)`, seconds rounded to 3, percent to 1 decimal, slowest first, ties by name. Percent is 0.0 when the total is 0\n\nUse only `clock()` to ask for the time, so that tests can pass a fake clock.",
+     "starter": "import time\nfrom contextlib import contextmanager\n\n\nclass Stopwatch:\n    def __init__(self, clock=time.perf_counter):\n        pass",
+     "hints": [
+      "`@contextmanager` works on methods, too.",
+      "Measure in `finally`, so that exceptions do not lose the time.",
+      "Keep a dict from name to seconds."
+     ],
+     "tests": [
+      {
+       "name": "two steps",
+       "code": "ticks = iter([0, 2, 10, 18])\nw = Stopwatch(clock=lambda: next(ticks))\nwith w.step('extract'): pass\nwith w.step('load'): pass\nexpect(w.report(), [('load', 8, 80.0), ('extract', 2, 20.0)], 'report()')"
+      },
+      {
+       "name": "the same step twice",
+       "code": "ticks = iter([0, 1, 5, 8])\nw = Stopwatch(clock=lambda: next(ticks))\nfor _ in range(2):\n    with w.step('load'): pass\nexpect(w.report(), [('load', 4, 100.0)], 'report()')"
+      },
+      {
+       "name": "exceptions",
+       "code": "ticks = iter([0, 3])\nw = Stopwatch(clock=lambda: next(ticks))\ntry:\n    with w.step('bad'):\n        raise RuntimeError('x')\nexcept RuntimeError:\n    pass\nelse:\n    raise AssertionError('the exception was swallowed')\nexpect(w.report(), [('bad', 3, 100.0)], 'report()')"
+      },
+      {
+       "name": "nothing measured, zero time",
+       "code": "expect(Stopwatch().report(), [], 'report of a new stopwatch')\nw = Stopwatch(clock=lambda: 7)\nwith w.step('a'): pass\nexpect(w.report(), [('a', 0, 0.0)], 'report with zero time')"
+      },
+      {
+       "name": "works with the real clock",
+       "code": "w = Stopwatch()\nwith w.step('a'): sum(range(1000))\nexpect_true(w.report()[0][1] >= 0 and w.report()[0][2] in (0.0, 100.0), 'report with the real clock: ' + str(w.report()))"
+      }
+     ],
+     "solution": "import time\nfrom contextlib import contextmanager\n\n\nclass Stopwatch:\n    def __init__(self, clock=time.perf_counter):\n        self._clock = clock\n        self._seconds = {}\n\n    @contextmanager\n    def step(self, name):\n        start = self._clock()\n        try:\n            yield\n        finally:\n            self._seconds[name] = self._seconds.get(name, 0) + self._clock() - start\n\n    def report(self):\n        total = sum(self._seconds.values())\n        rows = sorted(self._seconds.items(), key=lambda item: (-item[1], item[0]))\n        return [\n            (name, round(seconds, 3), round(100 * seconds / total, 1) if total else 0.0)\n            for name, seconds in rows\n        ]",
+     "explain": "`finally` runs with and without an exception. Passing the clock in is called dependency injection: the test controls the time and needs no `sleep`. In real pipelines such a report shows at a glance that 80% of the time goes into one step, and that is the only one worth improving."
+    },
+    {
+     "id": "d16-p02",
+     "type": "python",
+     "kind": "fix",
+     "title": "Twenty minutes for a multiplication",
+     "topic": "vectorisation",
+     "brief": "Fix a correct but very slow pandas function.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "`add_net` calculates the net amount per row with `iterrows`. On two million rows it runs for twenty minutes. Rewrite it with column operations; the result must be the same.\n\nRules: `net = qty * price * (1 - discount / 100)`, rounded to 2 decimals; a missing discount counts as 0; for the status `returned`, the net amount is negative.",
+     "starter": "import pandas as pd\n\n\ndef add_net(df):\n    result = []\n    for _, row in df.iterrows():\n        discount = 0 if pd.isna(row[\"discount\"]) else row[\"discount\"]\n        net = row[\"qty\"] * row[\"price\"] * (1 - discount / 100)\n        if row[\"status\"] == \"returned\":\n            net = -net\n        result.append(round(net, 2))\n    out = df.copy()\n    out[\"net\"] = result\n    return out",
+     "hints": [
+      "Write the formula with whole columns: `df['qty'] * df['price'] * ...`.",
+      "`fillna(0)` for the discount.",
+      "`np.where(df['status'] == 'returned', -1, 1)` gives the sign."
+     ],
+     "tests": [
+      {
+       "name": "values",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'qty': [2, 1, 3], 'price': [100.0, 50.0, 9.99], 'discount': [10.0, None, 0.0], 'status': ['ok', 'returned', 'ok']})\nexpect(list(add_net(df)['net']), [180.0, -50.0, 29.97], 'net')"
+      },
+      {
+       "name": "input untouched",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'qty': [1], 'price': [1.0], 'discount': [0.0], 'status': ['ok']})\nadd_net(df)\nexpect('net' in df.columns, False, 'net in the input')"
+      },
+      {
+       "name": "no row loops",
+       "code": "import pandas as pd\ndef forbidden(*a, **k): raise AssertionError('no iterrows, itertuples or apply, please')\nsaved = (pd.DataFrame.iterrows, pd.DataFrame.itertuples, pd.DataFrame.apply)\npd.DataFrame.iterrows = pd.DataFrame.itertuples = pd.DataFrame.apply = forbidden\ntry:\n    add_net(pd.DataFrame({'qty': [1], 'price': [1.0], 'discount': [0.0], 'status': ['ok']}))\nfinally:\n    pd.DataFrame.iterrows, pd.DataFrame.itertuples, pd.DataFrame.apply = saved"
+      },
+      {
+       "name": "fast enough",
+       "code": "import pandas as pd, time\nn = 200000\ndf = pd.DataFrame({'qty': [1] * n, 'price': [2.5] * n, 'discount': [None, 5.0] * (n // 2), 'status': ['ok', 'returned'] * (n // 2)})\nstart = time.perf_counter(); r = add_net(df); seconds = time.perf_counter() - start\nexpect(len(r), n, 'rows')\nexpect_true(seconds < 3, 'took %.1f seconds for 200,000 rows' % seconds)"
+      }
+     ],
+     "solution": "import numpy as np\nimport pandas as pd\n\n\ndef add_net(df):\n    factor = 1 - df[\"discount\"].fillna(0).astype(float) / 100\n    sign = np.where(df[\"status\"] == \"returned\", -1, 1)\n    return df.assign(net=(df[\"qty\"] * df[\"price\"] * factor * sign).round(2))",
+     "explain": "Every line works on a whole column in compiled code. `iterrows` creates a Series object for each row, which costs more than the calculation itself. Typical speed-up: a factor of 100 to 1,000. An IF inside the loop becomes `np.where`, several IFs become `np.select`.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d16-p03",
+     "type": "python",
+     "title": "A file in slices",
+     "topic": "read_csv with chunksize",
+     "brief": "Aggregate a big CSV chunk by chunk.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `totals_in_chunks(path, chunksize)`. The CSV has the columns `region`, `amount` and many others you do not need. Read it with `chunksize`, load **only** the two needed columns, and return a DataFrame:\n\n- `region`, `orders` (number of rows), `revenue` (sum of `amount`)\n- sorted by `region`, with a clean index\n- the result must not depend on the chunk size",
+     "starter": "import pandas as pd\n\n\ndef totals_in_chunks(path, chunksize):\n    pass",
+     "hints": [
+      "`for chunk in pd.read_csv(path, usecols=[...], chunksize=...)`",
+      "Collect one small summary per chunk in a list.",
+      "`pd.concat(parts)` and group once more, this time with `sum` for the counts."
+     ],
+     "tests": [
+      {
+       "name": "result",
+       "code": "expect(totals_in_chunks('orders.csv', 2).to_dict('records'), [{'region': 'Bukhara', 'orders': 2, 'revenue': 70}, {'region': 'Navoi', 'orders': 1, 'revenue': 5}, {'region': 'Tashkent', 'orders': 3, 'revenue': 600}], \"totals_in_chunks('orders.csv', 2)\")"
+      },
+      {
+       "name": "any chunk size",
+       "code": "a, b = totals_in_chunks('orders.csv', 1), totals_in_chunks('orders.csv', 1000)\nexpect(a.to_dict('list'), b.to_dict('list'), 'results with chunk size 1 and 1000')"
+      },
+      {
+       "name": "reads in chunks and only two columns",
+       "code": "import pandas as pd\nreal = pd.read_csv\ncalls = []\ndef spy(*a, **k):\n    calls.append(k); return real(*a, **k)\npd.read_csv = spy\ntry:\n    totals_in_chunks('orders.csv', 3)\nfinally:\n    pd.read_csv = real\nexpect_true(calls and calls[0].get('chunksize') == 3, 'read_csv was not called with chunksize=3')\nexpect(sorted(calls[0].get('usecols') or []), ['amount', 'region'], 'usecols')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef totals_in_chunks(path, chunksize):\n    parts = []\n    for chunk in pd.read_csv(path, usecols=[\"region\", \"amount\"], chunksize=chunksize):\n        parts.append(chunk.groupby(\"region\", as_index=False).agg(orders=(\"amount\", \"size\"), revenue=(\"amount\", \"sum\")))\n    combined = pd.concat(parts, ignore_index=True)\n    return combined.groupby(\"region\", as_index=False).agg(orders=(\"orders\", \"sum\"), revenue=(\"revenue\", \"sum\"))",
+     "explain": "Aggregate each chunk, then aggregate the aggregates: this is the map-reduce idea behind Spark. It works for sums, counts, minimum and maximum. An average needs sum **and** count from every chunk, and a median cannot be combined this way at all. `usecols` alone often halves time and memory.",
+     "files": {
+      "orders.csv": "order_id,region,amount,note\n1,Tashkent,100,x\n2,Bukhara,50,x\n3,Tashkent,200,y\n4,Navoi,5,\n5,Tashkent,300,z\n6,Bukhara,20,"
+     },
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d16-p04",
+     "type": "python",
+     "title": "Which rate was valid?",
+     "topic": "merge_asof (as-of join)",
+     "brief": "Attach the last known rate to each sale.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `convert_sales(sales, rates)`:\n\n- `sales`: `sale_id`, `day` (ISO text), `currency`, `amount`\n- `rates`: `day` (ISO text), `currency`, `rate`; not for every day, in any order\n\nFor each sale take the **latest rate on or before** the sale day in the same currency. Return `sale_id`, `amount_uzs` (`amount * rate`, rounded to 2 decimals; missing if there is no earlier rate), sorted by `sale_id` with a clean index.",
+     "starter": "import pandas as pd\n\n\ndef convert_sales(sales, rates):\n    pass",
+     "hints": [
+      "`pd.merge_asof(left, right, on='day', by='currency')`",
+      "Convert `day` to datetime and sort both frames by it first."
+     ],
+     "tests": [
+      {
+       "name": "last known rate",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_id': [2, 1, 3], 'day': ['2026-06-07', '2026-06-05', '2026-06-08'], 'currency': ['USD', 'USD', 'USD'], 'amount': [10.0, 10.0, 1.0]})\nr = pd.DataFrame({'day': ['2026-06-08', '2026-06-05'], 'currency': ['USD', 'USD'], 'rate': [12700.0, 12600.0]})\nexpect(convert_sales(s, r).to_dict('records'), [{'sale_id': 1, 'amount_uzs': 126000.0}, {'sale_id': 2, 'amount_uzs': 126000.0}, {'sale_id': 3, 'amount_uzs': 12700.0}], 'convert_sales(...)')"
+      },
+      {
+       "name": "currencies do not mix",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_id': [1], 'day': ['2026-06-07'], 'currency': ['EUR'], 'amount': [2.0]})\nr = pd.DataFrame({'day': ['2026-06-07', '2026-06-01'], 'currency': ['USD', 'EUR'], 'rate': [1.0, 14000.0]})\nexpect(float(convert_sales(s, r)['amount_uzs'].iloc[0]), 28000.0, 'amount_uzs')"
+      },
+      {
+       "name": "no earlier rate",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_id': [1], 'day': ['2026-06-01'], 'currency': ['USD'], 'amount': [2.0]})\nr = pd.DataFrame({'day': ['2026-06-02'], 'currency': ['USD'], 'rate': [5.0]})\nexpect(bool(convert_sales(s, r)['amount_uzs'].isna().iloc[0]), True, 'is amount_uzs missing')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef convert_sales(sales, rates):\n    left = sales.assign(day=pd.to_datetime(sales[\"day\"])).sort_values(\"day\")\n    right = rates.assign(day=pd.to_datetime(rates[\"day\"])).sort_values(\"day\")\n    merged = pd.merge_asof(left, right, on=\"day\", by=\"currency\")\n    merged[\"amount_uzs\"] = (merged[\"amount\"] * merged[\"rate\"]).round(2)\n    return merged.sort_values(\"sale_id\")[[\"sale_id\", \"amount_uzs\"]].reset_index(drop=True)",
+     "explain": "An *as-of join* finds the latest partner not later than the row itself. Exchange rates, prices, employee departments: everything with a validity period needs it. In SQL you would write `OUTER APPLY (SELECT TOP (1) rate ... WHERE day <= s.day ORDER BY day DESC)`. Both frames must be sorted by the time column, and that column must be a real date.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d16-p05",
+     "type": "python",
+     "title": "Sums of any period in no time",
+     "topic": "prefix sums",
+     "brief": "Answer thousands of range questions quickly.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "A dashboard asks for the revenue of arbitrary periods thousands of times. Write a class `RangeSum(values)`:\n\n- `total(start, end)`: sum of the positions `start` to `end`, **both included**, in constant time (no loop, no slice)\n- `average(start, end)`: the average, rounded to 2 decimals\n- positions outside the list or `start > end` raise `IndexError`",
+     "starter": "class RangeSum:\n    def __init__(self, values):\n        pass",
+     "hints": [
+      "Store the running total, with a 0 in front.",
+      "`total(a, b) = prefix[b + 1] - prefix[a]`"
+     ],
+     "tests": [
+      {
+       "name": "sums",
+       "code": "r = RangeSum([5, 1, 4, 10])\nexpect((r.total(0, 3), r.total(1, 2), r.total(3, 3)), (20, 5, 10), 'sums')"
+      },
+      {
+       "name": "average",
+       "code": "expect(RangeSum([1, 2, 2]).average(0, 2), 1.67, 'average(0, 2)')"
+      },
+      {
+       "name": "errors",
+       "code": "r = RangeSum([1, 2])\nfor a, b in ((-1, 0), (0, 2), (1, 0)):\n    expect_raises(IndexError, lambda: r.total(a, b))"
+      },
+      {
+       "name": "constant time",
+       "code": "class L(list):\n    def __getitem__(self, i):\n        if isinstance(i, slice): raise AssertionError('do not slice the list in total()')\n        return list.__getitem__(self, i)\nr = RangeSum(list(range(100000)))\nfor name, v in list(vars(r).items()):\n    if isinstance(v, list): setattr(r, name, L(v))\nimport time\nstart = time.perf_counter()\nfor _ in range(2000): r.total(0, 99999)\nexpect_true(time.perf_counter() - start < 1, '2,000 questions took too long')\nexpect(r.total(0, 99999), 4999950000, 'total(0, 99999)')"
+      }
+     ],
+     "solution": "from itertools import accumulate\n\n\nclass RangeSum:\n    def __init__(self, values):\n        self._prefix = [0, *accumulate(values)]\n\n    def total(self, start, end):\n        if not 0 <= start <= end < len(self._prefix) - 1:\n            raise IndexError(f\"invalid range {start}..{end}\")\n        return self._prefix[end + 1] - self._prefix[start]\n\n    def average(self, start, end):\n        return round(self.total(start, end) / (end - start + 1), 2)",
+     "explain": "`prefix[i]` is the sum of the first `i` values, so any range is one subtraction. Pay once when building, answer forever in O(1). Warehouses use the same trade: calculate summary tables at night, answer in milliseconds during the day."
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d16-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is parameter sniffing?",
+       "a": "When a procedure is compiled, SQL Server looks at the parameter values of that first call and builds the plan for them. The plan is cached and reused. If the values are distributed very unevenly, a plan made for a rare value can be terrible for a frequent one: a million key lookups instead of one scan.\n\nCures: a covering index that suits all values, `OPTION (RECOMPILE)`, `OPTIMIZE FOR`, or different queries for different cases. Since SQL Server 2022, the engine can keep several plans by itself.",
+       "topic": "performance"
+      },
+      {
+       "q": "How do you decide which index to create?",
+       "a": "I start with real queries: the ones that run most often or read most pages, taken from the plan cache or Query Store. For a query I put the equality columns first, then the range or sort column, and add the remaining columns with INCLUDE if there are few.\n\nThen I check existing indexes, because extending one is better than adding a similar one, and I weigh the write cost. After the change, I compare logical reads and look later whether the index is really used.",
+       "topic": "indexes"
+      },
+      {
+       "q": "Your pandas script runs out of memory. What are your options?",
+       "a": "Read less: only the needed columns (`usecols`) and rows, or filter in the database. Read in chunks and combine the partial results. Use smaller types: `category` for repeated texts, smaller integers.\n\nIf that is not enough, I move the work to where the data is, a SQL aggregation, or use DuckDB, Polars or Spark. A larger machine is the last option, not the first.",
+       "topic": "python"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d16-b01",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Rescue the slow dashboard",
+     "topic": "rewrite with rules, one pass per table",
+     "brief": "A management report that must read each table once.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "The dashboard query below runs for minutes on the production data. Rewrite it completely. The result must stay the same, and `market.orders`, `market.order_items` and `pay.payments` may each appear **only once**.\n\nFor every month of **2026** (month of `order_date`):\n\n- `month_no`\n- `orders`: number of orders\n- `active_customers`: number of different customers\n- `item_revenue`: sum of all line totals (`quantity * unit_price * (100 - discount_pct) / 100`), all statuses\n- `paid`: sum of successful payments of these orders\n- `orders_unpaid`: orders without any successful payment\n- sorted by `month_no`\n\nMind the fan-out between items and payments.",
+     "starter": "SELECT m.month_no,\n       (SELECT COUNT(*) FROM market.orders AS o WHERE YEAR(o.order_date) = 2026 AND MONTH(o.order_date) = m.month_no) AS orders,\n       (SELECT COUNT(DISTINCT o.customer_id) FROM market.orders AS o WHERE YEAR(o.order_date) = 2026 AND MONTH(o.order_date) = m.month_no) AS active_customers,\n       (SELECT SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100)\n        FROM market.orders AS o JOIN market.order_items AS oi ON oi.order_id = o.order_id\n        WHERE YEAR(o.order_date) = 2026 AND MONTH(o.order_date) = m.month_no) AS item_revenue,\n       (SELECT SUM(p.amount)\n        FROM market.orders AS o JOIN pay.payments AS p ON p.order_id = o.order_id\n        WHERE p.status = 'success' AND YEAR(o.order_date) = 2026 AND MONTH(o.order_date) = m.month_no) AS paid,\n       (SELECT COUNT(*) FROM market.orders AS o\n        WHERE YEAR(o.order_date) = 2026 AND MONTH(o.order_date) = m.month_no\n          AND NOT EXISTS (SELECT 1 FROM pay.payments AS p WHERE p.order_id = o.order_id AND p.status = 'success')) AS orders_unpaid\nFROM (SELECT DISTINCT MONTH(order_date) AS month_no FROM market.orders WHERE YEAR(order_date) = 2026) AS m\nORDER BY m.month_no;",
+     "hints": [
+      "Two CTEs with one row per `order_id`: item revenue and successful payments.",
+      "LEFT JOIN both to the orders.",
+      "Unpaid orders are those without a partner in the payments CTE."
+     ],
+     "solution": "WITH items AS (\n    SELECT order_id, SUM(quantity * unit_price * (100 - discount_pct) / 100) AS revenue\n    FROM market.order_items\n    GROUP BY order_id\n),\npaid AS (\n    SELECT order_id, SUM(amount) AS paid\n    FROM pay.payments\n    WHERE status = 'success'\n    GROUP BY order_id\n)\nSELECT MONTH(o.order_date) AS month_no,\n       COUNT(*) AS orders,\n       COUNT(DISTINCT o.customer_id) AS active_customers,\n       SUM(i.revenue) AS item_revenue,\n       ISNULL(SUM(p.paid), 0) AS paid,\n       SUM(CASE WHEN p.order_id IS NULL THEN 1 ELSE 0 END) AS orders_unpaid\nFROM market.orders AS o\nLEFT JOIN items AS i ON i.order_id = o.order_id\nLEFT JOIN paid AS p ON p.order_id = o.order_id\nWHERE o.order_date >= '20260101'\n  AND o.order_date <  '20270101'\nGROUP BY MONTH(o.order_date)\nORDER BY month_no;",
+     "explain": "Each child table is reduced to one row per order, once. After that there is exactly one row per order, and all five numbers are plain aggregates. With indexes on `order_items (order_id)` and `payments (order_id, status)`, and a date filter that can use an index, the query reads a fraction of the pages. When you present such a rewrite at work, show the logical reads before and after.",
+     "pg": "Identical apart from `EXTRACT(MONTH FROM ...)` and `COALESCE`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "market\\s*\\.\\s*orders\\b[\\s\\S]*market\\s*\\.\\s*orders\\b",
+        "need": false,
+        "msg": "The numbers are right, but market.orders is still read more than once."
+       },
+       {
+        "re": "order_items\\b[\\s\\S]*market\\s*\\.\\s*order_items\\b",
+        "need": false,
+        "msg": "market.order_items is still read more than once."
+       },
+       {
+        "re": "pay\\s*\\.\\s*payments\\b[\\s\\S]*pay\\s*\\.\\s*payments\\b",
+        "need": false,
+        "msg": "pay.payments is still read more than once."
+       },
+       {
+        "re": "YEAR\\s*\\(",
+        "need": false,
+        "msg": "There is still YEAR() around a column. Use a date range."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d16-b02",
+     "type": "python",
+     "title": "Card fraud in one pass",
+     "topic": "two pointers per user, efficiency",
+     "brief": "Find bursts of transactions quickly.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "A card is suspicious when it has **at least `k` transactions within `seconds` seconds**. Write `find_bursts(transactions, k, seconds)`:\n\n- `transactions`: list of `(card, time, amount)`, time in whole seconds, **unsorted**, up to a million entries\n- two transactions belong together if their times differ by **at most** `seconds`\n- return for each suspicious card a tuple `(card, start, count, total)` for its **largest** burst: the window with the most transactions; in a tie, the earliest. `start` is the time of its first transaction, `total` the sum of the amounts\n- sorted by `count` from high to low, then `card`\n\nComparing all pairs of a card is too slow; sort, then move two pointers.",
+     "starter": "def find_bursts(transactions, k, seconds):\n    pass",
+     "hints": [
+      "Group by card, sort each list by time.",
+      "Move the right pointer one by one; move the left pointer while the window is too long.",
+      "Update the total when an entry enters and when it leaves."
+     ],
+     "tests": [
+      {
+       "name": "simple burst",
+       "code": "t = [('A', 0, 10), ('A', 30, 20), ('A', 60, 30), ('A', 500, 5), ('B', 0, 1), ('B', 100, 1)]\nexpect(find_bursts(t, 3, 60), [('A', 0, 3, 60)], 'find_bursts(t, 3, 60)')"
+      },
+      {
+       "name": "the border counts",
+       "code": "t = [('A', 0, 1), ('A', 60, 1)]\nexpect((len(find_bursts(t, 2, 60)), len(find_bursts(t, 2, 59))), (1, 0), 'bursts with 60 and 59 seconds')"
+      },
+      {
+       "name": "unsorted, largest window, earliest in a tie",
+       "code": "t = [('A', 105, 1), ('A', 100, 1), ('A', 5, 2), ('A', 0, 2), ('A', 300, 9)]\nexpect(find_bursts(t, 2, 10), [('A', 0, 2, 4)], 'find_bursts(t, 2, 10)')"
+      },
+      {
+       "name": "order of the result",
+       "code": "t = [('Z', 0, 1), ('Z', 1, 1), ('C', 0, 1), ('C', 1, 1), ('D', 0, 1), ('D', 1, 1), ('D', 2, 1)]\nexpect([r[0] for r in find_bursts(t, 2, 5)], ['D', 'C', 'Z'], 'cards')"
+      },
+      {
+       "name": "same second",
+       "code": "expect(find_bursts([('A', 7, 1), ('A', 7, 2), ('A', 7, 3)], 3, 0), [('A', 7, 3, 6)], 'three in one second')"
+      },
+      {
+       "name": "large input",
+       "code": "import time\nt = [('A', i, 1) for i in range(60000)]\nstart = time.perf_counter()\nr = find_bursts(t, 100, 30000)\nseconds = time.perf_counter() - start\nexpect(r, [('A', 0, 30001, 30001)], 'burst of a very active card')\nexpect_true(seconds < 4, 'took %.1f seconds. Do not add up every window from scratch' % seconds)"
+      }
+     ],
+     "solution": "from collections import defaultdict\n\n\ndef largest_window(events, seconds):\n    best = (0, None, 0)\n    first, total = 0, 0\n    for last, (time, amount) in enumerate(events):\n        total += amount\n        while time - events[first][0] > seconds:\n            total -= events[first][1]\n            first += 1\n        count = last - first + 1\n        if count > best[0]:\n            best = (count, events[first][0], total)\n    return best\n\n\ndef find_bursts(transactions, k, seconds):\n    by_card = defaultdict(list)\n    for card, time, amount in transactions:\n        by_card[card].append((time, amount))\n    bursts = []\n    for card, events in by_card.items():\n        events.sort()\n        count, start, total = largest_window(events, seconds)\n        if count >= k:\n            bursts.append((card, start, count, total))\n    return sorted(bursts, key=lambda b: (-b[2], b[0]))",
+     "explain": "Both pointers only move forward, so after sorting the work per card is linear. The running total is corrected at both ends instead of being added up again. Interviewers of banks and payment companies ask variants of this question all the time; the SQL version uses `COUNT(*) OVER (... RANGE ...)` or a self join on time."
+    }
+   ]
+  }
+ ]
+}

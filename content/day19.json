@@ -1,0 +1,487 @@
+{
+ "id": "d19",
+ "title": "Production Python",
+ "intro": "A script that works on your laptop is one thing, a job that runs every night for three years is another. Today you learn the habits that make the difference: retries, checkpoints, validation, monitoring, clean logs.",
+ "sections": [
+  {
+   "id": "python",
+   "title": "Python: reliable ingestion",
+   "cheat": "```\nimport requests\n\nresponse = requests.get(url, params={\"page\": 1}, headers={\"Authorization\": f\"Bearer {token}\"}, timeout=30)\nresponse.raise_for_status()                      # turns 4xx and 5xx into an exception\ndata = response.json()\n```\n\n| status | meaning | reaction |\n|---|---|---|\n| 200 | fine | use the data |\n| 400, 404, 422 | the request is wrong | do not retry, fix the code |\n| 401, 403 | not allowed | check the token, do not retry |\n| 429 | too many requests | wait as long as `Retry-After` says |\n| 500, 502, 503 | the server has a problem | retry with growing pauses |\n\n- Always set a `timeout`. Without it, a request may wait forever, and so does your pipeline.\n- **Checkpoint:** save how far you got after each page, so that a restart continues there.\n- Validate at the border: wrong types and missing fields must not travel deeper into the system.\n- Secrets come from the environment and never appear in logs, error messages or Git.\n- Log as JSON lines: machines can search them.",
+   "tasks": [
+    {
+     "id": "d19-p01",
+     "type": "python",
+     "title": "All pages of an API",
+     "topic": "cursor pagination, protection against loops",
+     "brief": "Read an API page by page as a generator.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "An API returns its data in pages. `get(cursor)` returns a dict `{\"items\": [...], \"next\": \"abc\"}`; the first call uses `cursor=None`, and on the last page `next` is `None` or missing.\n\nWrite a generator `read_all(get, max_pages=1000)`:\n\n- it yields the items one by one and requests a page only when it is needed\n- empty pages in the middle are possible\n- if a cursor appears that was already used, raise `RuntimeError` (a broken API would loop forever)\n- after `max_pages` requests with more data still announced, raise `RuntimeError` as well",
+     "starter": "def read_all(get, max_pages=1000):\n    yield",
+     "hints": [
+      "`yield from page['items']`",
+      "Remember used cursors in a set.",
+      "A `for` loop with `range(max_pages)`, and an error after it."
+     ],
+     "tests": [
+      {
+       "name": "three pages, one empty",
+       "code": "pages = {None: {'items': [1, 2], 'next': 'a'}, 'a': {'items': [], 'next': 'b'}, 'b': {'items': [3]}}\nexpect(list(read_all(pages.get)), [1, 2, 3], 'items')"
+      },
+      {
+       "name": "lazy",
+       "code": "calls = []\ndef get(c):\n    calls.append(c); return {'items': [len(calls)], 'next': len(calls)}\ng = read_all(get)\nnext(g); next(g)\nexpect(calls, [None, 1], 'requests after two items')"
+      },
+      {
+       "name": "cursor repeats",
+       "code": "pages = {None: {'items': [1], 'next': 'a'}, 'a': {'items': [2], 'next': 'a'}}\nexpect_raises(RuntimeError, lambda: list(read_all(pages.get)))"
+      },
+      {
+       "name": "too many pages",
+       "code": "expect_raises(RuntimeError, lambda: list(read_all(lambda c: {'items': [], 'next': (c or 0) + 1}, max_pages=5)))"
+      },
+      {
+       "name": "exactly max_pages is fine",
+       "code": "pages = {None: {'items': [1], 'next': 'a'}, 'a': {'items': [2], 'next': None}}\nexpect(list(read_all(pages.get, max_pages=2)), [1, 2], 'items with max_pages=2')"
+      }
+     ],
+     "solution": "def read_all(get, max_pages=1000):\n    cursor, seen = None, set()\n    for _ in range(max_pages):\n        page = get(cursor)\n        yield from page[\"items\"]\n        cursor = page.get(\"next\")\n        if cursor is None:\n            return\n        if cursor in seen:\n            raise RuntimeError(f\"cursor {cursor!r} was already used\")\n        seen.add(cursor)\n    raise RuntimeError(f\"more than {max_pages} pages\")",
+     "explain": "The caller sees one flat stream and knows nothing about pages. `yield from` passes on all items of a page. The two safety nets cost three lines and prevent a job that runs all night in a circle. Cursor pagination is more reliable than page numbers, because new records do not shift the pages."
+    },
+    {
+     "id": "d19-p02",
+     "type": "python",
+     "title": "Check it at the door",
+     "topic": "schema validation, nested data",
+     "brief": "Validate records against a small schema.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `validate(record, schema)` that returns a list of error texts (empty when everything is fine). A schema maps field names to rules:\n\n```\nschema = {\n    \"id\":     {\"type\": int, \"required\": True},\n    \"email\":  {\"type\": str},\n    \"status\": {\"type\": str, \"allowed\": [\"new\", \"paid\"]},\n    \"amount\": {\"type\": (int, float), \"min\": 0},\n    \"address\": {\"type\": dict, \"schema\": {\"city\": {\"type\": str, \"required\": True}}},\n}\n```\n\nError texts, in the order of the schema:\n\n- `id: missing` (required, but absent or `None`)\n- `email: expected str, got int` (for several types: `expected int or float, got str`). `True` is **not** a valid `int`\n- `status: 'x' is not allowed`\n- `amount: -5 is below 0`\n- nested errors get the path: `address.city: missing`\n- unknown fields at the end, sorted: `colour: unknown field`\n- optional fields may be absent or `None`. After a type error, the other rules of this field are not checked",
+     "starter": "def validate(record, schema):\n    pass",
+     "hints": [
+      "Go through the schema, not through the record.",
+      "Handle `bool` separately before `isinstance`.",
+      "For nested dicts call `validate` again with a longer path."
+     ],
+     "tests": [
+      {
+       "name": "valid record",
+       "code": "schema = {'id': {'type': int, 'required': True}, 'amount': {'type': (int, float), 'min': 0}, 'note': {'type': str}}\nexpect(validate({'id': 1, 'amount': 2.5, 'note': None}, schema), [], 'errors')"
+      },
+      {
+       "name": "missing and wrong types",
+       "code": "schema = {'id': {'type': int, 'required': True}, 'email': {'type': str}, 'amount': {'type': (int, float)}}\nexpect(validate({'id': None, 'email': 5, 'amount': '7'}, schema), ['id: missing', 'email: expected str, got int', 'amount: expected int or float, got str'], 'errors')"
+      },
+      {
+       "name": "allowed and min",
+       "code": "schema = {'status': {'type': str, 'allowed': ['new', 'paid']}, 'amount': {'type': int, 'min': 0}}\nexpect(validate({'status': 'x', 'amount': -5}, schema), [\"status: 'x' is not allowed\", 'amount: -5 is below 0'], 'errors')"
+      },
+      {
+       "name": "a bool is not an int",
+       "code": "expect(validate({'id': True}, {'id': {'type': int}}), ['id: expected int, got bool'], 'errors')\nexpect(validate({'ok': True}, {'ok': {'type': bool}}), [], 'errors for a real bool')"
+      },
+      {
+       "name": "nested and unknown fields",
+       "code": "schema = {'address': {'type': dict, 'schema': {'city': {'type': str, 'required': True}, 'geo': {'type': dict, 'schema': {'lat': {'type': float}}}}}}\nexpect(validate({'z': 1, 'address': {'geo': {'lat': 'x'}, 'b': 2}, 'a': 0}, schema), ['address.city: missing', 'address.geo.lat: expected float, got str', 'address.b: unknown field', 'a: unknown field', 'z: unknown field'], 'errors')"
+      }
+     ],
+     "solution": "def type_ok(value, types):\n    if isinstance(value, bool):\n        return bool in types\n    return isinstance(value, types)\n\n\ndef validate(record, schema, path=\"\"):\n    errors = []\n    for field, rule in schema.items():\n        name = path + field\n        value = record.get(field)\n        if value is None:\n            if rule.get(\"required\"):\n                errors.append(f\"{name}: missing\")\n            continue\n        types = rule[\"type\"] if isinstance(rule[\"type\"], tuple) else (rule[\"type\"],)\n        if not type_ok(value, types):\n            wanted = \" or \".join(t.__name__ for t in types)\n            errors.append(f\"{name}: expected {wanted}, got {type(value).__name__}\")\n            continue\n        if \"allowed\" in rule and value not in rule[\"allowed\"]:\n            errors.append(f\"{name}: {value!r} is not allowed\")\n        if \"min\" in rule and value < rule[\"min\"]:\n            errors.append(f\"{name}: {value} is below {rule['min']}\")\n        if \"schema\" in rule:\n            errors.extend(validate(value, rule[\"schema\"], name + \".\"))\n    errors.extend(f\"{path}{field}: unknown field\" for field in sorted(set(record) - set(schema)))\n    return errors",
+     "explain": "All errors at once, each with its path: the partner can fix everything in one go. `isinstance(True, int)` is True in Python, because `bool` is a subclass of `int`; that surprise has put many `1`s into amount columns. In projects you would use *pydantic*, which works like this at heart."
+    },
+    {
+     "id": "d19-p03",
+     "type": "python",
+     "title": "Talk to a moody server",
+     "topic": "status codes, Retry-After, backoff",
+     "brief": "React correctly to every kind of answer.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `call_api(send, sleep, max_attempts=5)`. `send()` returns a tuple `(status, headers, body)`; `sleep(seconds)` waits (the tests pass a fake).\n\n- `200` to `299`: return `body`\n- `429`: wait `Retry-After` seconds (a text in `headers`, default 1) and try again\n- `500` to `599`: wait 1, 2, 4, 8 ... seconds (doubling with each **server error**) and try again\n- all others: raise `ApiError` at once\n- after `max_attempts` requests: raise `ApiError` without another pause\n\n`ApiError` is your own exception with the attributes `status` and `body`.",
+     "starter": "class ApiError(Exception):\n    pass\n\n\ndef call_api(send, sleep, max_attempts=5):\n    pass",
+     "hints": [
+      "Decide in this order: success, 429, 5xx, everything else.",
+      "Keep the pause for server errors in its own variable.",
+      "No `sleep` after the last attempt."
+     ],
+     "tests": [
+      {
+       "name": "success",
+       "code": "expect(call_api(lambda: (201, {}, {'id': 1}), None), {'id': 1}, 'body')"
+      },
+      {
+       "name": "server errors",
+       "code": "answers = iter([(500, {}, ''), (503, {}, ''), (200, {}, 'ok')])\nw = []\nexpect((call_api(lambda: next(answers), w.append), w), ('ok', [1, 2]), '(body, pauses)')"
+      },
+      {
+       "name": "Retry-After",
+       "code": "answers = iter([(429, {'Retry-After': '7'}, ''), (429, {}, ''), (200, {}, 'ok')])\nw = []\nexpect((call_api(lambda: next(answers), w.append), w), ('ok', [7, 1]), '(body, pauses)')"
+      },
+      {
+       "name": "429 does not make the server-error pause longer",
+       "code": "answers = iter([(500, {}, ''), (429, {'Retry-After': '9'}, ''), (500, {}, ''), (200, {}, 'ok')])\nw = []\ncall_api(lambda: next(answers), w.append)\nexpect(w, [1, 9, 2], 'pauses')"
+      },
+      {
+       "name": "client errors are not repeated",
+       "code": "calls = []\ndef send():\n    calls.append(1); return (404, {}, 'nothing here')\ntry:\n    call_api(send, lambda s: None)\nexcept ApiError as e:\n    expect((e.status, e.body, len(calls)), (404, 'nothing here', 1), '(status, body, requests)')\nelse:\n    raise AssertionError('no ApiError for status 404')"
+      },
+      {
+       "name": "gives up",
+       "code": "calls, w = [], []\ndef send():\n    calls.append(1); return (500, {}, 'x')\ntry:\n    call_api(send, w.append, max_attempts=3)\nexcept ApiError as e:\n    expect((e.status, len(calls), w), (500, 3, [1, 2]), '(status, requests, pauses)')\nelse:\n    raise AssertionError('no ApiError after three attempts')"
+      }
+     ],
+     "solution": "class ApiError(Exception):\n    def __init__(self, status, body):\n        super().__init__(f\"API answered {status}: {body}\")\n        self.status = status\n        self.body = body\n\n\ndef call_api(send, sleep, max_attempts=5):\n    pause = 1\n    for attempt in range(1, max_attempts + 1):\n        status, headers, body = send()\n        if 200 <= status < 300:\n            return body\n        if status == 429:\n            wait = int(headers.get(\"Retry-After\", 1))\n        elif status >= 500:\n            wait, pause = pause, pause * 2\n        else:\n            raise ApiError(status, body)\n        if attempt == max_attempts:\n            raise ApiError(status, body)\n        sleep(wait)",
+     "explain": "The reaction depends on who is to blame: a 4xx is your mistake, a 5xx theirs, and 429 is a polite request to slow down. Repeating a 404 a thousand times helps nobody and may get your IP blocked. Libraries such as *tenacity* offer this as a decorator, but you should know what they do."
+    },
+    {
+     "id": "d19-p04",
+     "type": "python",
+     "title": "Continue where you stopped",
+     "topic": "checkpoints, atomic state file",
+     "brief": "Make an ingestion restartable.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "Write `ingest(fetch_page, save, state_path)`:\n\n- `fetch_page(page)` returns a list of records for page 0, 1, 2 ...; an empty list means the end\n- `save(records)` stores them\n- after **each** saved page, the number of the **next** page is written to `state_path` as JSON: `{\"next_page\": 3}`. Write it atomically (temporary file plus `os.replace`)\n- on start, continue with the page from the state file, if it exists; a damaged file raises `ValueError` with a clear text instead of starting from 0\n- when everything is done, the state file stays, so that the next run continues with new pages\n- return the number of records saved in this run",
+     "starter": "import json\nimport os\n\n\ndef ingest(fetch_page, save, state_path):\n    pass",
+     "hints": [
+      "Read the state, loop while pages arrive: save, count, increase, write the state.",
+      "`json.JSONDecodeError` is a subclass of `ValueError`; still give it a clear text.",
+      "Temporary file and `os.replace`, as on day 5."
+     ],
+     "tests": [
+      {
+       "name": "complete run",
+       "code": "import json\npages = [[1, 2], [3], []]\nsaved = []\nn = ingest(lambda p: pages[p], saved.extend, 's1.json')\nexpect((n, saved, json.load(open('s1.json'))), (3, [1, 2, 3], {'next_page': 2}), '(count, saved, state)')"
+      },
+      {
+       "name": "restart after a crash",
+       "code": "import json\npages = [['a'], ['b'], ['c'], []]\nsaved = []\nboom = [True]\ndef fetch(p):\n    if p == 2 and boom[0]: raise ConnectionError('down')\n    return pages[p]\ntry: ingest(fetch, saved.extend, 's2.json')\nexcept ConnectionError: pass\nboom[0] = False\nn = ingest(fetch, saved.extend, 's2.json')\nexpect((n, saved), (1, ['a', 'b', 'c']), '(records in the second run, everything saved)')"
+      },
+      {
+       "name": "a page that could not be saved is repeated",
+       "code": "saved = []\nfail = [True]\ndef save(r):\n    if fail[0]: fail[0] = False; raise IOError('disk full')\n    saved.extend(r)\npages = [[1], []]\ntry: ingest(lambda p: pages[p], save, 's3.json')\nexcept IOError: pass\ningest(lambda p: pages[p], save, 's3.json')\nexpect(saved, [1], 'saved')"
+      },
+      {
+       "name": "new pages later",
+       "code": "pages = [[1], [], []]\nsaved = []\ningest(lambda p: pages[p], saved.extend, 's4.json')\npages[1] = [2]\nexpect((ingest(lambda p: pages[p], saved.extend, 's4.json'), saved), (1, [1, 2]), '(count, saved)')"
+      },
+      {
+       "name": "damaged state file",
+       "code": "open('s5.json', 'w').write('{\"next_pa')\nexpect_raises(ValueError, lambda: ingest(lambda p: [], lambda r: None, 's5.json'))\nopen('s6.json', 'w').write('{}')\nexpect_raises(ValueError, lambda: ingest(lambda p: [], lambda r: None, 's6.json'))"
+      },
+      {
+       "name": "no temporary files left",
+       "code": "import os\nbefore = set(os.listdir('.'))\ningest(lambda p: [[1], []][p], lambda r: None, 's7.json')\nexpect(sorted(set(os.listdir('.')) - before), ['s7.json'], 'new files')"
+      }
+     ],
+     "solution": "import json\nimport os\n\n\ndef read_state(path):\n    if not os.path.exists(path):\n        return 0\n    with open(path, encoding=\"utf-8\") as fh:\n        try:\n            return int(json.load(fh)[\"next_page\"])\n        except (json.JSONDecodeError, KeyError, TypeError) as error:\n            raise ValueError(f\"state file {path} is damaged\") from error\n\n\ndef write_state(path, next_page):\n    tmp = f\"{path}.tmp\"\n    with open(tmp, \"w\", encoding=\"utf-8\") as fh:\n        json.dump({\"next_page\": next_page}, fh)\n    os.replace(tmp, path)\n\n\ndef ingest(fetch_page, save, state_path):\n    page = read_state(state_path)\n    count = 0\n    while records := fetch_page(page):\n        save(records)\n        count += len(records)\n        page += 1\n        write_state(state_path, page)\n    return count",
+     "explain": "The order is the whole secret: **save first, then move the checkpoint**. If the program dies in between, the page is loaded a second time (*at least once*), which an idempotent `save` survives. The other way round, a page would be lost for good. Kafka consumers commit their offsets by the same rule. Starting from 0 after a damaged file might load millions of rows twice, so stopping is the better choice."
+    },
+    {
+     "id": "d19-p05",
+     "type": "python",
+     "kind": "fix",
+     "title": "The password in the log",
+     "topic": "secrets, structured logging",
+     "brief": "Fix a JSON logger that prints secrets.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "`log_event` writes one JSON line per event into `out` (a list). Yesterday the security team found passwords and card numbers in the log files.\n\nFix it. The input must not be changed, and other values stay as they are:\n\n- the value of every key that contains `password`, `token`, `secret` or `api_key` (any case, at any depth in dicts and lists) becomes `***`\n- in **all** texts, a run of 16 digits, also written in groups of four with spaces or hyphens, is replaced by `**** **** **** 1234` with its last four digits",
+     "starter": "import json\n\n\ndef log_event(out, name, **fields):\n    out.append(json.dumps({\"event\": name, **fields}, ensure_ascii=False))",
+     "hints": [
+      "Write a recursive function that returns a masked **copy**.",
+      "For keys: `re.search('password|token|secret|api_key', key, re.IGNORECASE)`.",
+      "For cards: `(?:\\d{4}[ -]?){3}(\\d{4})` with a look-around on both sides."
+     ],
+     "tests": [
+      {
+       "name": "ordinary events",
+       "code": "import json\nout = []\nlog_event(out, 'load', rows=5, table='orders', ok=True)\nexpect(json.loads(out[0]), {'event': 'load', 'rows': 5, 'table': 'orders', 'ok': True}, 'log line')"
+      },
+      {
+       "name": "secret keys",
+       "code": "import json\nout = []\nlog_event(out, 'connect', user='etl', Password='x1', db_token='t', config={'API_KEY': 'k', 'host': 'db1', 'list': [{'client_secret': 5}]})\nexpect(json.loads(out[0]), {'event': 'connect', 'user': 'etl', 'Password': '***', 'db_token': '***', 'config': {'API_KEY': '***', 'host': 'db1', 'list': [{'client_secret': '***'}]}}, 'log line')"
+      },
+      {
+       "name": "card numbers in texts",
+       "code": "import json\nout = []\nlog_event(out, 'pay', note='card 8600123456781234 used', items=['8600 1234 5678 9999', '8600-1234-5678-0001'])\nexpect(json.loads(out[0]), {'event': 'pay', 'note': 'card **** **** **** 1234 used', 'items': ['**** **** **** 9999', '**** **** **** 0001']}, 'log line')"
+      },
+      {
+       "name": "other numbers stay",
+       "code": "import json\nout = []\nlog_event(out, 'x', phone='+998901234567', ref='12345678901234567890', short='1234 5678')\nexpect(json.loads(out[0]), {'event': 'x', 'phone': '+998901234567', 'ref': '12345678901234567890', 'short': '1234 5678'}, 'log line')"
+      },
+      {
+       "name": "the input is not changed",
+       "code": "cfg = {'password': 'p', 'a': [1]}\nlog_event([], 'x', config=cfg)\nexpect(cfg, {'password': 'p', 'a': [1]}, 'the dict you passed in')"
+      }
+     ],
+     "solution": "import json\nimport re\n\nSECRET_KEY = re.compile(r\"password|token|secret|api_key\", re.IGNORECASE)\nCARD = re.compile(r\"(?<!\\d)(?:\\d{4}[ -]?){3}(\\d{4})(?!\\d)\")\n\n\ndef mask(value):\n    if isinstance(value, dict):\n        return {key: \"***\" if SECRET_KEY.search(str(key)) else mask(item) for key, item in value.items()}\n    if isinstance(value, (list, tuple)):\n        return [mask(item) for item in value]\n    if isinstance(value, str):\n        return CARD.sub(r\"**** **** **** \\1\", value)\n    return value\n\n\ndef log_event(out, name, **fields):\n    out.append(json.dumps({\"event\": name, **mask(fields)}, ensure_ascii=False))",
+     "explain": "Logs are copied to many systems and read by many people, so a secret in a log is a leaked secret. Masking in one central place protects against the forgetfulness of all colleagues. `(?<!\\d)` and `(?!\\d)` make sure that the 16 digits are not part of a longer number. In banks, card data in logs is a violation of the PCI DSS standard."
+    }
+   ]
+  },
+  {
+   "id": "sql",
+   "title": "SQL: big tables and monitoring",
+   "cheat": "```\n-- partitioning: one table, stored in pieces by date\nCREATE PARTITION FUNCTION pf_month (DATE) AS RANGE RIGHT FOR VALUES ('20260501', '20260601');\nCREATE PARTITION SCHEME ps_month AS PARTITION pf_month ALL TO ([PRIMARY]);\nCREATE TABLE lab.sales (...) ON ps_month (sale_date);\nTRUNCATE TABLE lab.sales WITH (PARTITIONS (1));            -- removes a whole month in a moment\n\nCREATE CLUSTERED COLUMNSTORE INDEX cci ON lab.facts;       -- stores columns instead of rows, highly compressed\n```\n\n- **Partitioning** helps to manage large tables (load, archive, delete by month) and to read only the needed pieces. It is not a replacement for an index.\n- `RANGE RIGHT`: the boundary value belongs to the partition on its **right**. For dates this is what you want: `'20260601'` opens June.\n- **Columnstore** reads only the columns a query needs, compressed and in batches. Excellent for sums over millions of rows, poor for single-row lookups and many small updates.\n- **Summary tables:** recalculate the affected days completely (delete and insert). Adding differences to old totals goes wrong at the first restart.\n- **Monitoring questions:** Did the job run? In time? With a normal number of rows? Is the newest row fresh? Do the totals agree?\n\n| backup | contains |\n|---|---|\n| full | the whole database |\n| differential | changes since the last full backup |\n| log | every change since the last log backup; makes a restore to any minute possible |",
+   "tasks": [
+    {
+     "id": "d19-s01",
+     "type": "sql",
+     "title": "Is today normal?",
+     "topic": "anomaly check against the same weekday",
+     "brief": "Compare each day with the average of the last four same weekdays.",
+     "minutes": 12,
+     "level": 3,
+     "drill": true,
+     "ticket": "A monitoring query for the daily load. For every day of **June 2026**, compare the number of orders with the average of the **four previous same weekdays** (7, 14, 21 and 28 days earlier).\n\n- `d`: the day\n- `orders`: number of orders on this day (0 if none)\n- `expected`: average of the four earlier days, 1 decimal\n- `state`: `low` if `orders < 0.5 * expected`, `high` if `orders > 1.5 * expected`, otherwise `ok` (compare with the unrounded average)\n- only days that are **not** `ok`, sorted by `d`\n\nStart from `core.calendar`, so that days without orders exist as well.",
+     "starter": "-- Your query",
+     "hints": [
+      "Daily counts with the calendar first, beginning in May.",
+      "`LAG(orders, 7)` is the same weekday of last week, because no day is missing.",
+      "Filter on June only **after** the LAG step."
+     ],
+     "solution": "WITH daily AS (\n    SELECT c.date_key AS d, COUNT(o.order_id) AS orders\n    FROM core.calendar AS c\n    LEFT JOIN market.orders AS o\n           ON o.order_date >= c.date_key\n          AND o.order_date <  DATEADD(DAY, 1, c.date_key)\n    WHERE c.date_key >= '20260501'\n      AND c.date_key <= '20260630'\n    GROUP BY c.date_key\n),\ncompared AS (\n    SELECT d, orders,\n           (LAG(orders, 7) OVER (ORDER BY d) + LAG(orders, 14) OVER (ORDER BY d)\n            + LAG(orders, 21) OVER (ORDER BY d) + LAG(orders, 28) OVER (ORDER BY d)) / 4.0 AS expected\n    FROM daily\n),\njudged AS (\n    SELECT d, orders, expected,\n           CASE WHEN orders < 0.5 * expected THEN 'low'\n                WHEN orders > 1.5 * expected THEN 'high'\n                ELSE 'ok' END AS state\n    FROM compared\n    WHERE d >= '20260601'\n)\nSELECT d, orders, CAST(ROUND(expected, 1) AS DECIMAL(8,1)) AS expected, state\nFROM judged\nWHERE state <> 'ok'\nORDER BY d;",
+     "explain": "\"The job is green\" does not mean that the data is right: a source that sends half of its rows causes no error. Comparing with the same weekday respects the weekly rhythm. Because every day exists as a row, `LAG(orders, 7)` is exactly one week. Tools such as Monte Carlo or Soda sell this idea with a nice interface.",
+     "pg": "Identical apart from the date arithmetic.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d19-s02",
+     "type": "sql",
+     "title": "Which jobs are late?",
+     "topic": "freshness monitoring",
+     "brief": "Find jobs without a recent success.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "`#jobs (job_name, max_age_hours)` says how old the last success of a job may be. `#runs (run_id, job_name, started_at, status)` contains all runs with `success` or `failed`. The time \"now\" is **2026-07-01 08:00**.\n\nReturn all jobs that need attention:\n\n- `job_name`\n- `last_success`: start of the latest successful run, NULL if there was never one\n- `hours_ago`: full hours since then (`DATEDIFF(HOUR, ...)`), NULL if never\n- `failures_since`: number of failed runs **after** the last success (all failed runs if there was none)\n- only jobs whose last success is older than `max_age_hours`, or that never succeeded\n- sorted by `job_name`",
+     "starter": "DECLARE @now DATETIME2(0) = '2026-07-01T08:00:00';\n\n-- #jobs and #runs are ready",
+     "hints": [
+      "Start from `#jobs`, not from `#runs`.",
+      "The last success per job in a CTE, LEFT JOIN, then two conditions with OR."
+     ],
+     "solution": "DECLARE @now DATETIME2(0) = '2026-07-01T08:00:00';\n\nWITH last_ok AS (\n    SELECT job_name, MAX(started_at) AS last_success\n    FROM #runs\n    WHERE status = 'success'\n    GROUP BY job_name\n)\nSELECT j.job_name,\n       l.last_success,\n       DATEDIFF(HOUR, l.last_success, @now) AS hours_ago,\n       (SELECT COUNT(*)\n        FROM #runs AS r\n        WHERE r.job_name = j.job_name\n          AND r.status = 'failed'\n          AND (l.last_success IS NULL OR r.started_at > l.last_success)) AS failures_since\nFROM #jobs AS j\nLEFT JOIN last_ok AS l ON l.job_name = j.job_name\nWHERE l.last_success IS NULL\n   OR DATEDIFF(HOUR, l.last_success, @now) > j.max_age_hours\nORDER BY j.job_name;",
+     "explain": "Monitoring must also notice what did **not** happen: a job that never started writes no error. So the list of expected jobs is the starting point, and the LEFT JOIN finds the silent ones. `now` as a variable makes the query testable.",
+     "pg": "`EXTRACT(EPOCH FROM now - last_success) / 3600`",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #jobs (job_name VARCHAR(30) NOT NULL PRIMARY KEY, max_age_hours INT NOT NULL);\nINSERT INTO #jobs (job_name, max_age_hours) VALUES ('load_orders', 2), ('load_payments', 2), ('daily_report', 26), ('export_bank', 26), ('new_job', 24), ('cleanup', 200);\nCREATE TABLE #runs (run_id INT NOT NULL PRIMARY KEY, job_name VARCHAR(30) NOT NULL, started_at DATETIME2(0) NOT NULL, status VARCHAR(10) NOT NULL);\nINSERT INTO #runs (run_id, job_name, started_at, status)\nVALUES (1, 'load_orders', '2026-07-01T07:00:00', 'success'), (2, 'load_payments', '2026-07-01T04:00:00', 'success'), (3, 'load_payments', '2026-07-01T05:00:00', 'failed'),\n       (4, 'load_payments', '2026-07-01T06:00:00', 'failed'), (5, 'daily_report', '2026-06-30T06:30:00', 'success'), (6, 'export_bank', '2026-06-28T02:00:00', 'failed'),\n       (7, 'export_bank', '2026-06-29T02:00:00', 'success'), (8, 'cleanup', '2026-06-25T01:00:00', 'success'), (9, 'export_bank', '2026-06-30T02:00:00', 'failed'), (10, 'load_orders', '2026-07-01T06:00:00', 'failed');"
+     }
+    },
+    {
+     "id": "d19-s03",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The total that grows by itself",
+     "topic": "idempotent summary tables",
+     "brief": "Fix a refresh that counts twice when it runs twice.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "`#daily (d, orders, revenue)` is a summary table. `#new_orders (order_id, d, amount)` contains **all** orders of the days that have to be refreshed. The script in the editor adds the new numbers to the old ones. After a failed night the job was started a second time, and the revenue doubled.\n\nRewrite it: for every day that appears in `#new_orders`, the row in `#daily` is **replaced** by freshly calculated numbers. Days that are not in `#new_orders` stay. The script must give the same result after one, two or ten runs.\n\nThe check runs your script and then compares the table. `#daily` already contains the result of an earlier run.",
+     "starter": "UPDATE t\nSET t.orders = t.orders + n.orders,\n    t.revenue = t.revenue + n.revenue\nFROM #daily AS t\nJOIN (SELECT d, COUNT(*) AS orders, SUM(amount) AS revenue\n      FROM #new_orders\n      GROUP BY d) AS n ON n.d = t.d;\n\nINSERT INTO #daily (d, orders, revenue)\nSELECT n.d, COUNT(*), SUM(n.amount)\nFROM #new_orders AS n\nWHERE NOT EXISTS (SELECT 1 FROM #daily AS t WHERE t.d = n.d)\nGROUP BY n.d;",
+     "hints": [
+      "What happens to `+=` when the job runs again?",
+      "Delete the affected days, then insert them freshly from `#new_orders`."
+     ],
+     "solution": "BEGIN TRANSACTION;\n\nDELETE FROM #daily\nWHERE d IN (SELECT d FROM #new_orders);\n\nINSERT INTO #daily (d, orders, revenue)\nSELECT d, COUNT(*), SUM(amount)\nFROM #new_orders\nGROUP BY d;\n\nCOMMIT TRANSACTION;",
+     "explain": "`orders = orders + n` depends on what was there before, so every repetition changes the result. Replacing the whole day depends only on the source. As a rule for pipelines: calculate **states**, not **steps**. The transaction keeps readers from seeing a day without a row.",
+     "pg": "Identical, or `INSERT ... ON CONFLICT (d) DO UPDATE SET orders = EXCLUDED.orders, ...`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT d, orders, revenue FROM #daily ORDER BY d;",
+      "setup": "CREATE TABLE #daily (d DATE NOT NULL PRIMARY KEY, orders INT NOT NULL, revenue DECIMAL(14,2) NOT NULL);\nINSERT INTO #daily (d, orders, revenue) VALUES ('20260628', 5, 1000), ('20260629', 2, 300), ('20260630', 1, 50);\nCREATE TABLE #new_orders (order_id INT NOT NULL PRIMARY KEY, d DATE NOT NULL, amount DECIMAL(12,2) NOT NULL);\nINSERT INTO #new_orders (order_id, d, amount) VALUES (1, '20260629', 100), (2, '20260629', 200), (3, '20260630', 50), (4, '20260630', 70), (5, '20260701', 10);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d19-s04",
+     "type": "sql",
+     "title": "A table in monthly pieces",
+     "topic": "partition function, partition scheme",
+     "brief": "Create a partitioned table and load it.",
+     "minutes": 12,
+     "level": 3,
+     "ticket": "Create a table that is partitioned by month and fill it with the orders of April to June 2026:\n\n1. a partition function **`pf_lab_month`** on `DATE`, `RANGE RIGHT`, with the boundaries `2026-05-01` and `2026-06-01` (so there are three partitions)\n2. a partition scheme **`ps_lab_month`** with all partitions on `[PRIMARY]`\n3. the table **`lab.orders_by_month`** `(order_id INT NOT NULL, order_day DATE NOT NULL, status VARCHAR(20) NOT NULL)` on this scheme\n4. insert the orders with `order_date` from `2026-04-01` up to `2026-07-01` (excluded)\n\nThe check counts the rows of each partition.",
+     "starter": "-- function, scheme, table, insert",
+     "hints": [
+      "`CREATE PARTITION FUNCTION name (DATE) AS RANGE RIGHT FOR VALUES (...)`",
+      "`CREATE PARTITION SCHEME name AS PARTITION function ALL TO ([PRIMARY])`",
+      "The table ends with `ON scheme (column)` instead of a semicolon after the bracket."
+     ],
+     "solution": "CREATE PARTITION FUNCTION pf_lab_month (DATE)\n    AS RANGE RIGHT FOR VALUES ('20260501', '20260601');\n\nCREATE PARTITION SCHEME ps_lab_month\n    AS PARTITION pf_lab_month ALL TO ([PRIMARY]);\n\nCREATE TABLE lab.orders_by_month (\n    order_id INT NOT NULL,\n    order_day DATE NOT NULL,\n    status VARCHAR(20) NOT NULL\n) ON ps_lab_month (order_day);\n\nINSERT INTO lab.orders_by_month (order_id, order_day, status)\nSELECT order_id, CAST(order_date AS DATE), status\nFROM market.orders\nWHERE order_date >= '20260401'\n  AND order_date <  '20260701';",
+     "explain": "The function says where to cut, the scheme says where the pieces are stored, the table names the column. A query with `WHERE order_day >= '20260601'` reads only one piece (*partition elimination*). The biggest win is in maintenance: a month of a billion rows is archived with `ALTER TABLE ... SWITCH` in a second. In data lakes, folders such as `month=2026-06` play the same role.",
+     "pg": "`CREATE TABLE orders (...) PARTITION BY RANGE (order_day);` and one `CREATE TABLE ... PARTITION OF orders FOR VALUES FROM ('2026-06-01') TO ('2026-07-01')` per month.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT $PARTITION.pf_lab_month(order_day) AS partition_no, COUNT(*) AS rows_in_it, MIN(order_day) AS first_day, MAX(order_day) AS last_day\nFROM lab.orders_by_month\nGROUP BY $PARTITION.pf_lab_month(order_day)\nORDER BY partition_no;",
+      "setup": "DROP TABLE IF EXISTS lab.orders_by_month;\nIF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = 'ps_lab_month') DROP PARTITION SCHEME ps_lab_month;\nIF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = 'pf_lab_month') DROP PARTITION FUNCTION pf_lab_month;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d19-l01",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: rows against columns",
+     "topic": "columnstore index",
+     "minutes": 12,
+     "ticket": "How much does a columnstore save? In SSMS, with the actual plan (Ctrl+M) and `SET STATISTICS IO, TIME ON`.\n\n**1. Prepare** two tables with the same million rows:\n\n```\nDROP TABLE IF EXISTS lab.facts_row, lab.facts_col;\nSELECT e.event_id * 10 + v.n AS id, e.customer_id, e.event_type, e.event_time, e.device, e.amount, e.session_id\nINTO lab.facts_row\nFROM perf.events AS e CROSS JOIN (VALUES (0), (1), (2), (3), (4)) AS v (n);\nSELECT * INTO lab.facts_col FROM lab.facts_row;\n\nCREATE UNIQUE CLUSTERED INDEX cx ON lab.facts_row (id);\nCREATE CLUSTERED COLUMNSTORE INDEX cci ON lab.facts_col;\n```\n\n**2. Compare the size:**\n\n```\nEXEC sp_spaceused 'lab.facts_row';\nEXEC sp_spaceused 'lab.facts_col';\n```\n\n**3. The same report on both tables.** Compare the reads and the times:\n\n```\nSELECT device, COUNT(*) AS events, SUM(amount) AS total FROM lab.facts_row GROUP BY device;\nSELECT device, COUNT(*) AS events, SUM(amount) AS total FROM lab.facts_col GROUP BY device;\n```\n\n**4. A single row from both:**\n\n```\nSELECT * FROM lab.facts_row WHERE id = 777770;\nSELECT * FROM lab.facts_col WHERE id = 777770;\n```\n\n**5. Clean up:** `DROP TABLE lab.facts_row, lab.facts_col;`",
+     "questions": [
+      {
+       "prompt": "How many rows does each table have?",
+       "type": "value",
+       "accept": [
+        "1000000",
+        "1,000,000"
+       ],
+       "explain": "200,000 events times 5."
+      },
+      {
+       "prompt": "Which table is smaller (column `data` plus `index_size`)?",
+       "type": "choice",
+       "options": [
+        "The columnstore table, by a large factor",
+        "The rowstore table",
+        "Both are the same size"
+       ],
+       "answer": 0,
+       "explain": "Values of one column are similar and compress very well: `device` has only three different texts."
+      },
+      {
+       "prompt": "Why does the report read so much less from the columnstore?",
+       "type": "choice",
+       "options": [
+        "It reads only the columns `device` and `amount`, and they are compressed",
+        "It uses an index seek",
+        "It returns an estimate"
+       ],
+       "answer": 0,
+       "explain": "The rowstore has to read complete rows, including columns nobody asked for. In addition, the columnstore works in *batch mode*, about 900 rows at a time."
+      },
+      {
+       "prompt": "Which table is better for query 4, the single row?",
+       "type": "choice",
+       "options": [
+        "The rowstore: a seek with about three page reads",
+        "The columnstore",
+        "No difference"
+       ],
+       "answer": 0,
+       "explain": "To rebuild one row, the columnstore must open a segment of every column. So: applications use rowstore, analytics uses columnstore. Snowflake, BigQuery, Redshift and Parquet files are all columnar."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d19-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "How do you make a data pipeline reliable?",
+       "a": "Every step must be repeatable: idempotent writes, one transaction per unit of work, a checkpoint that moves only after the data is saved. External calls get timeouts and retries with growing pauses, but only for errors that can heal.\n\nInput is validated at the border, bad records go to a reject table with a reason. And I monitor the data, not only the job: row counts, freshness, comparison with a normal day, and an alert that reaches a person.",
+       "topic": "pipelines"
+      },
+      {
+       "q": "When would you use a columnstore index?",
+       "a": "For large tables that are mostly read by analytical queries: sums and groups over many rows and few columns. Data is stored by column, compresses ten times or more, and is processed in batches.\n\nI would not use it for tables with many single-row lookups or frequent small updates. Loading works best in batches of more than 100,000 rows, so that full compressed row groups are created.",
+       "topic": "performance"
+      },
+      {
+       "q": "What is the difference between at-least-once and exactly-once processing?",
+       "a": "At-least-once: after a failure, some records may be processed twice, but none is lost. At-most-once: no duplicates, but losses are possible. Exactly-once is what everybody wants, and across several systems it is hard to guarantee.\n\nThe practical solution: at-least-once delivery plus idempotent writes. If a record arrives twice, the upsert by its key makes the second one harmless, and the effect is exactly once.",
+       "topic": "pipelines"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d19-b01",
+     "type": "python",
+     "title": "A complete ingestion",
+     "topic": "pagination, validation, dedup, upsert, report",
+     "brief": "From API pages to a clean database table.",
+     "minutes": 24,
+     "level": 3,
+     "ticket": "Put the pieces together. Write `sync_customers(get_page, conn, run_date)`:\n\n- `get_page(page)` returns `{\"items\": [...], \"last\": bool}` for page 1, 2, 3 ...\n- an item: `{\"id\": 7, \"name\": \" Aziz \", \"email\": \"A@x.uz\", \"updated_at\": \"2026-06-01T10:00:00\"}`\n- `conn` is a sqlite3 connection with the tables\n\n```\ncustomers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, updated_at TEXT)\nsync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)\n```\n\nRules:\n\n- **reject** an item when `id` is not an `int`, or the name is missing or empty after trimming, or `updated_at` is missing\n- `name` is trimmed, `email` trimmed and lower-cased, missing or empty becomes `None`\n- the same id may appear several times: the latest `updated_at` wins\n- insert new customers; update known ones **only if** the incoming `updated_at` is **newer** than the stored one\n- write one row into `sync_runs`; if a row for this `run_date` exists, replace it\n- everything in **one transaction**: if anything fails, including a page request, the database stays as it was, and the exception goes on\n- return the four numbers as a dict: `received`, `rejected`, `inserted`, `updated`",
+     "starter": "def sync_customers(get_page, conn, run_date):\n    pass",
+     "hints": [
+      "Fetch and clean all pages first; touch the database only afterwards.",
+      "A dict `{id: row}` with a comparison of `updated_at` removes duplicates.",
+      "Split into new and newer rows by comparing with the stored `updated_at` values.",
+      "`type(id_) is int` excludes `True`."
+     ],
+     "tests": [
+      {
+       "name": "first run",
+       "code": "import sqlite3\ndef db():\n    c = sqlite3.connect(':memory:')\n    c.execute('CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, updated_at TEXT)')\n    c.execute('CREATE TABLE sync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)')\n    c.commit(); return c\nconn = db()\npages = {1: {'items': [{'id': 2, 'name': ' Lola ', 'email': ' L@X.uz ', 'updated_at': '2026-06-01'}, {'id': 1, 'name': 'Aziz', 'updated_at': '2026-06-01'}], 'last': False}, 2: {'items': [{'id': 'x', 'name': 'n', 'updated_at': 'u'}, {'id': 3, 'name': '  ', 'updated_at': 'u'}, {'id': 4, 'name': 'Bek'}], 'last': True}}\nexpect(sync_customers(pages.get, conn, '2026-07-01'), {'received': 5, 'rejected': 3, 'inserted': 2, 'updated': 0}, 'returned numbers')\nconn.rollback()\nexpect(conn.execute('SELECT * FROM customers ORDER BY id').fetchall(), [(1, 'Aziz', None, '2026-06-01'), (2, 'Lola', 'l@x.uz', '2026-06-01')], 'customers')\nexpect(conn.execute('SELECT * FROM sync_runs').fetchall(), [('2026-07-01', 5, 3, 2, 0)], 'sync_runs')"
+      },
+      {
+       "name": "updates only when newer, duplicates",
+       "code": "import sqlite3\nc = sqlite3.connect(':memory:')\nc.execute('CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, updated_at TEXT)')\nc.execute('CREATE TABLE sync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)')\nc.executemany('INSERT INTO customers VALUES (?, ?, ?, ?)', [(1, 'old', None, '2026-06-05'), (2, 'keep', None, '2026-06-09')]); c.commit()\nitems = [{'id': 1, 'name': 'b', 'updated_at': '2026-06-07'}, {'id': 1, 'name': 'c', 'updated_at': '2026-06-08'}, {'id': 1, 'name': 'a', 'updated_at': '2026-06-06'}, {'id': 2, 'name': 'late', 'updated_at': '2026-06-09'}]\nexpect(sync_customers(lambda p: {'items': items, 'last': True}, c, 'd'), {'received': 4, 'rejected': 0, 'inserted': 0, 'updated': 1}, 'returned numbers')\nexpect(c.execute('SELECT id, name FROM customers ORDER BY id').fetchall(), [(1, 'c'), (2, 'keep')], 'customers')"
+      },
+      {
+       "name": "second run on the same day",
+       "code": "import sqlite3\nc = sqlite3.connect(':memory:')\nc.execute('CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, updated_at TEXT)')\nc.execute('CREATE TABLE sync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)')\npage = {'items': [{'id': 1, 'name': 'a', 'updated_at': 'x'}], 'last': True}\nsync_customers(lambda p: page, c, 'd1')\nexpect(sync_customers(lambda p: page, c, 'd1'), {'received': 1, 'rejected': 0, 'inserted': 0, 'updated': 0}, 'second run')\nexpect(c.execute('SELECT * FROM sync_runs').fetchall(), [('d1', 1, 0, 0, 0)], 'sync_runs')"
+      },
+      {
+       "name": "a failing page changes nothing",
+       "code": "import sqlite3\nc = sqlite3.connect(':memory:')\nc.execute('CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, updated_at TEXT)')\nc.execute('CREATE TABLE sync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)')\nc.commit()\ndef get(p):\n    if p == 2: raise ConnectionError('down')\n    return {'items': [{'id': 1, 'name': 'a', 'updated_at': 'x'}], 'last': False}\nexpect_raises(ConnectionError, lambda: sync_customers(get, c, 'd'))\nexpect((c.execute('SELECT COUNT(*) FROM customers').fetchone()[0], c.execute('SELECT COUNT(*) FROM sync_runs').fetchone()[0]), (0, 0), 'rows in the two tables')"
+      },
+      {
+       "name": "a failing write changes nothing",
+       "code": "import sqlite3\nc = sqlite3.connect(':memory:')\nc.execute(\"CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT CHECK (name <> 'bad'), email TEXT, updated_at TEXT)\")\nc.execute('CREATE TABLE sync_runs (run_date TEXT PRIMARY KEY, received INTEGER, rejected INTEGER, inserted INTEGER, updated INTEGER)')\nc.commit()\nitems = [{'id': 1, 'name': 'good', 'updated_at': 'x'}, {'id': 2, 'name': 'bad', 'updated_at': 'x'}]\nexpect_raises(sqlite3.IntegrityError, lambda: sync_customers(lambda p: {'items': items, 'last': True}, c, 'd'))\nexpect(c.execute('SELECT COUNT(*) FROM customers').fetchone()[0], 0, 'customers')"
+      }
+     ],
+     "solution": "def read_items(get_page):\n    page = 1\n    while True:\n        answer = get_page(page)\n        yield from answer[\"items\"]\n        if answer[\"last\"]:\n            return\n        page += 1\n\n\ndef clean(item):\n    id_, name = item.get(\"id\"), (item.get(\"name\") or \"\").strip()\n    if type(id_) is not int or not name or not item.get(\"updated_at\"):\n        return None\n    email = (item.get(\"email\") or \"\").strip().lower() or None\n    return id_, name, email, item[\"updated_at\"]\n\n\ndef sync_customers(get_page, conn, run_date):\n    numbers = {\"received\": 0, \"rejected\": 0, \"inserted\": 0, \"updated\": 0}\n    latest = {}\n    for item in read_items(get_page):\n        numbers[\"received\"] += 1\n        row = clean(item)\n        if row is None:\n            numbers[\"rejected\"] += 1\n        elif row[0] not in latest or row[3] > latest[row[0]][3]:\n            latest[row[0]] = row\n\n    try:\n        stored = dict(conn.execute(\"SELECT id, updated_at FROM customers\"))\n        new = [row for id_, row in latest.items() if id_ not in stored]\n        newer = [row for id_, row in latest.items() if id_ in stored and row[3] > stored[id_]]\n        conn.executemany(\"INSERT INTO customers (id, name, email, updated_at) VALUES (?, ?, ?, ?)\", new)\n        conn.executemany(\"UPDATE customers SET name = ?, email = ?, updated_at = ? WHERE id = ?\",\n                         [(name, email, updated_at, id_) for id_, name, email, updated_at in newer])\n        numbers[\"inserted\"], numbers[\"updated\"] = len(new), len(newer)\n        conn.execute(\"DELETE FROM sync_runs WHERE run_date = ?\", (run_date,))\n        conn.execute(\"INSERT INTO sync_runs VALUES (?, ?, ?, ?, ?)\", (run_date, *numbers.values()))\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    return numbers",
+     "explain": "Read everything, clean, deduplicate in memory, then write in one short transaction. The pages are fetched **before** the transaction begins: slow network calls do not belong between BEGIN and COMMIT. Four small functions, each testable alone. If you can write this in 25 minutes and explain every decision, you are ready for middle-level interviews."
+    },
+    {
+     "id": "d19-b01s",
+     "type": "sql",
+     "title": "A health report for all loads",
+     "topic": "window functions on log data",
+     "brief": "Summarise a run log for the operations team.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "`#runs (run_id, job_name, started_at, finished_at, status, rows_loaded)` is the log of all loads in June 2026. Create the monthly health report, one row per job:\n\n- `job_name`\n- `runs`, `failed`\n- `success_pct`: successful runs in percent, 1 decimal\n- `avg_minutes`: average duration of the **successful** runs in minutes, 1 decimal (calculate in seconds)\n- `longest_fail_streak`: the highest number of failed runs **in a row**, 0 if there were none\n- sorted by `success_pct` from low to high, then `job_name`",
+     "starter": "-- #runs is ready",
+     "hints": [
+      "First build the simple aggregates without the streak.",
+      "Streak: `ROW_NUMBER() OVER (all runs) - ROW_NUMBER() OVER (runs with the same status)` is constant within a streak.",
+      "Reduce the streaks to one row per job before the join."
+     ],
+     "solution": "WITH numbered AS (\n    SELECT job_name, status,\n           ROW_NUMBER() OVER (PARTITION BY job_name ORDER BY started_at, run_id)\n         - ROW_NUMBER() OVER (PARTITION BY job_name, status ORDER BY started_at, run_id) AS grp\n    FROM #runs\n),\nstreaks AS (\n    SELECT job_name, COUNT(*) AS length\n    FROM numbered\n    WHERE status = 'failed'\n    GROUP BY job_name, grp\n),\nworst AS (\n    SELECT job_name, MAX(length) AS longest\n    FROM streaks\n    GROUP BY job_name\n)\nSELECT r.job_name,\n       COUNT(*) AS runs,\n       SUM(CASE WHEN r.status = 'failed' THEN 1 ELSE 0 END) AS failed,\n       CAST(ROUND(100.0 * SUM(CASE WHEN r.status = 'success' THEN 1 ELSE 0 END) / COUNT(*), 1) AS DECIMAL(5,1)) AS success_pct,\n       CAST(ROUND(AVG(CASE WHEN r.status = 'success' THEN DATEDIFF(SECOND, r.started_at, r.finished_at) / 60.0 END), 1) AS DECIMAL(8,1)) AS avg_minutes,\n       ISNULL(MAX(w.longest), 0) AS longest_fail_streak\nFROM #runs AS r\nLEFT JOIN worst AS w ON w.job_name = r.job_name\nGROUP BY r.job_name\nORDER BY success_pct, r.job_name;",
+     "explain": "The streak uses the second form of gaps and islands: the difference of two row numbers, one over all runs and one over the runs with the same status. Within a streak both grow together, so the difference is constant. `AVG` over a CASE without ELSE ignores the failed runs, because NULLs do not count.",
+     "pg": "`EXTRACT(EPOCH FROM finished_at - started_at) / 60`",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #runs (run_id INT NOT NULL PRIMARY KEY, job_name VARCHAR(20) NOT NULL, started_at DATETIME2(0) NOT NULL, finished_at DATETIME2(0) NOT NULL, status VARCHAR(10) NOT NULL, rows_loaded INT NULL);\nINSERT INTO #runs (run_id, job_name, started_at, finished_at, status, rows_loaded)\nSELECT DAY(c.date_key) * 10 + j.n, j.job_name,\n       DATEADD(HOUR, j.n, CAST(c.date_key AS DATETIME2(0))),\n       DATEADD(SECOND, 200 * j.n + 37 * (DAY(c.date_key) % 9), DATEADD(HOUR, j.n, CAST(c.date_key AS DATETIME2(0)))),\n       CASE WHEN (j.n = 1 AND DAY(c.date_key) IN (4, 5, 6, 17)) OR (j.n = 2 AND DAY(c.date_key) % 7 = 0) OR (j.n = 4 AND DAY(c.date_key) >= 24) THEN 'failed' ELSE 'success' END,\n       100 * DAY(c.date_key)\nFROM core.calendar AS c\nCROSS JOIN (VALUES (1, 'orders'), (2, 'payments'), (3, 'customers'), (4, 'bank_export')) AS j (n, job_name)\nWHERE c.date_key >= '20260601' AND c.date_key <= '20260630';"
+     }
+    }
+   ]
+  }
+ ]
+}

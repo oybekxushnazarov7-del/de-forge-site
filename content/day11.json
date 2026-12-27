@@ -1,0 +1,553 @@
+{
+ "id": "d11",
+ "title": "Data quality and ETL",
+ "intro": "The core of the job. You receive dirty data, find out what is wrong with it, clean it, load it and prove that nothing was lost. The day ends with your first project in VS Code against the real server.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: from staging to trusted data",
+   "cheat": "```\nsource  ->  staging (raw text)  ->  clean and checked  ->  target table  ->  reports\n            nothing is lost         rejects with a reason   upsert by business key\n```\n\n| step | what it does | typical tool |\n|---|---|---|\n| profile | count rows, missing values, distinct values | aggregates, `UNION ALL` |\n| standardise | one spelling, one format | `TRIM`, `LOWER`, mapping table |\n| validate | every rule returns its bad rows | anti join, `CASE`, `TRY_CONVERT` |\n| deduplicate | one row per business key | `ROW_NUMBER` |\n| load | insert new, update changed | `MERGE` or UPDATE + INSERT |\n| reconcile | compare source and target | counts, sums, `EXCEPT`, `FULL JOIN` |\n\n- **Watermark:** remember the highest `updated_at` you have loaded, and next time read only newer rows. Use the time of the **change**, not the business date.\n- **Full load** replaces everything: simple, but slow for big tables. **Incremental load** moves only changes: fast, but needs a reliable change column and handles deletes separately.\n- Every number in a report needs a control total. If source and target disagree, stop.",
+   "tasks": [
+    {
+     "id": "d11-s01",
+     "type": "sql",
+     "title": "First look at the raw table",
+     "topic": "data profiling",
+     "brief": "Count missing and distinct values per column.",
+     "minutes": 8,
+     "level": 1,
+     "ticket": "Before you load a new source, you profile it. For the columns `phone`, `email` and `birth_date` of `stg.customers_raw`, return one row per column:\n\n- `column_name`\n- `total_rows`\n- `missing`: NULL **or** empty after trimming\n- `distinct_values`: number of different non-missing values\n- sorted by `column_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "One SELECT per column, joined with `UNION ALL`.",
+      "`NULLIF(TRIM(phone), '')` treats empty text as missing."
+     ],
+     "solution": "SELECT 'phone' AS column_name,\n       COUNT(*) AS total_rows,\n       SUM(CASE WHEN phone IS NULL OR TRIM(phone) = '' THEN 1 ELSE 0 END) AS missing,\n       COUNT(DISTINCT NULLIF(TRIM(phone), '')) AS distinct_values\nFROM stg.customers_raw\nUNION ALL\nSELECT 'email', COUNT(*),\n       SUM(CASE WHEN email IS NULL OR TRIM(email) = '' THEN 1 ELSE 0 END),\n       COUNT(DISTINCT NULLIF(TRIM(email), ''))\nFROM stg.customers_raw\nUNION ALL\nSELECT 'birth_date', COUNT(*),\n       SUM(CASE WHEN birth_date IS NULL OR TRIM(birth_date) = '' THEN 1 ELSE 0 END),\n       COUNT(DISTINCT NULLIF(TRIM(birth_date), ''))\nFROM stg.customers_raw\nORDER BY column_name;",
+     "explain": "Ten minutes of profiling save days of surprises. `NULLIF(TRIM(x), '')` turns empty texts into NULL, which COUNT ignores. Note that comparisons ignore upper and lower case with the usual SQL Server collation, so `A@x.uz` and `a@x.uz` count as one value.",
+     "pg": "The same idea, but PostgreSQL compares case-sensitively, so the distinct counts may be higher.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d11-s02",
+     "type": "sql",
+     "title": "Twenty-five spellings, nine places",
+     "topic": "mapping table, standardisation",
+     "brief": "Map messy city names to official regions.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "The column `city` of `stg.customers_raw` contains `Toshkent`, `tashkent `, `TASHKENT`, `Xiva`, `Khiva` and so on. A mapping table is ready: `#city_alias (alias, region_name)` with lower-case aliases.\n\nReturn one row per region:\n\n- `region_name`\n- `rows_in_raw`: number of raw rows\n- `spellings`: number of different original spellings, counted case-sensitively on the untrimmed text (use `COUNT(DISTINCT city COLLATE Latin1_General_BIN2)`)\n- most rows first, then `region_name`\n\nCities without a mapping must appear as `UNMAPPED`, so that nothing gets lost. Here there are none, but tomorrow there may be.",
+     "starter": "-- #city_alias (alias, region_name) is ready",
+     "hints": [
+      "Clean the join key: `LOWER(TRIM(city))`.",
+      "Use a LEFT JOIN and replace a missing region with a label."
+     ],
+     "solution": "SELECT ISNULL(a.region_name, N'UNMAPPED') AS region_name,\n       COUNT(*) AS rows_in_raw,\n       COUNT(DISTINCT r.city COLLATE Latin1_General_BIN2) AS spellings\nFROM stg.customers_raw AS r\nLEFT JOIN #city_alias AS a ON a.alias = LOWER(TRIM(r.city))\nGROUP BY ISNULL(a.region_name, N'UNMAPPED')\nORDER BY rows_in_raw DESC, region_name;",
+     "explain": "A mapping table beats a CASE with 25 branches: new spellings are data, not code, and a colleague from the business can maintain it. The LEFT JOIN with the label `UNMAPPED` makes gaps visible. An inner join would drop unknown cities without a sound.",
+     "pg": "`lower(trim(city))` is required here, because PostgreSQL compares text case-sensitively.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #city_alias (alias NVARCHAR(40) NOT NULL PRIMARY KEY, region_name NVARCHAR(60) NOT NULL);\nINSERT INTO #city_alias (alias, region_name)\nVALUES (N'tashkent', N'Tashkent City'), (N'toshkent', N'Tashkent City'),\n       (N'samarkand', N'Samarkand'), (N'samarqand', N'Samarkand'),\n       (N'bukhara', N'Bukhara'), (N'buxoro', N'Bukhara'),\n       (N'fergana', N'Fergana'), (N'farg''ona', N'Fergana'),\n       (N'andijan', N'Andijan'), (N'andijon', N'Andijan'),\n       (N'namangan', N'Namangan'),\n       (N'khiva', N'Khorezm'), (N'xiva', N'Khorezm'),\n       (N'nukus', N'Karakalpakstan');"
+     }
+    },
+    {
+     "id": "d11-s03",
+     "type": "sql",
+     "title": "The same person in two systems",
+     "topic": "matching on a cleaned key",
+     "brief": "Find customers known to more than one source system.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "CRM, app and call centre send their own customer lists. Use the **cleaned phone** as the key (rule from day 7: remove `+`, `-`, `(`, `)` and spaces; 12 digits starting with 998, or 9 digits; key = last 9 digits).\n\nReturn phones that appear in **at least two different** source systems:\n\n- `phone_key`: 9 digits\n- `rows_found`\n- `systems`: distinct system names in alphabetical order, separated by `, `\n- sorted by `rows_found` from high to low, then `phone_key`",
+     "starter": "-- Your query",
+     "hints": [
+      "First strip, then filter the valid lengths, then take the last 9 digits.",
+      "Group by phone **and** system first; a second grouping counts the systems."
+     ],
+     "solution": "WITH stripped AS (\n    SELECT source_system,\n           REPLACE(TRANSLATE(phone, '+-()', '    '), ' ', '') AS digits\n    FROM stg.customers_raw\n),\nkeyed AS (\n    SELECT source_system, RIGHT(digits, 9) AS phone_key\n    FROM stripped\n    WHERE LEN(digits) = 9\n       OR (LEN(digits) = 12 AND LEFT(digits, 3) = '998')\n),\nper_system AS (\n    SELECT phone_key, source_system, COUNT(*) AS n\n    FROM keyed\n    GROUP BY phone_key, source_system\n)\nSELECT phone_key,\n       SUM(n) AS rows_found,\n       STRING_AGG(source_system, ', ') WITHIN GROUP (ORDER BY source_system) AS systems\nFROM per_system\nGROUP BY phone_key\nHAVING COUNT(*) >= 2\nORDER BY rows_found DESC, phone_key;",
+     "explain": "Matching only works on a normalised key; the raw phones would hardly ever be equal. Grouping in two steps (first by phone and system, then by phone) gives the distinct list of systems, because `STRING_AGG` cannot do DISTINCT in SQL Server. This is the beginning of master data management: one person, one record.",
+     "pg": "`STRING_AGG(DISTINCT source_system, ', ' ORDER BY source_system)`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d11-s04",
+     "type": "sql",
+     "title": "A rule book for payments",
+     "topic": "data quality checks as rows",
+     "brief": "Run several rules and report failures per rule.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#payments (payment_id, order_id, method, amount, status, paid_at)` is a payment export with planted errors. Return one row per rule, **also for rules without failures**:\n\n| rule_name | a row fails when |\n|---|---|\n| `amount positive` | amount is NULL, 0 or negative |\n| `known method` | method is NULL or not one of `card`, `cash`, `wallet`, `transfer` |\n| `order exists` | the order_id is not in `market.orders` |\n| `unique payment_id` | the payment_id appears more than once (count **all** rows with such an id) |\n\nColumns: `rule_name`, `failed_rows`, sorted by `rule_name`.",
+     "starter": "-- one row per rule",
+     "hints": [
+      "Each rule: `SELECT 'name', (SELECT COUNT(*) FROM #payments WHERE ...)`.",
+      "`NOT IN` does not catch NULL. Add `method IS NULL OR`.",
+      "For duplicates, count all rows whose id appears more than once."
+     ],
+     "solution": "SELECT 'amount positive' AS rule_name,\n       (SELECT COUNT(*) FROM #payments WHERE amount IS NULL OR amount <= 0) AS failed_rows\nUNION ALL\nSELECT 'known method',\n       (SELECT COUNT(*) FROM #payments WHERE method IS NULL OR method NOT IN ('card', 'cash', 'wallet', 'transfer'))\nUNION ALL\nSELECT 'order exists',\n       (SELECT COUNT(*) FROM #payments AS p\n        WHERE NOT EXISTS (SELECT 1 FROM market.orders AS o WHERE o.order_id = p.order_id))\nUNION ALL\nSELECT 'unique payment_id',\n       (SELECT COUNT(*) FROM #payments\n        WHERE payment_id IN (SELECT payment_id FROM #payments GROUP BY payment_id HAVING COUNT(*) > 1))\nORDER BY rule_name;",
+     "explain": "Every rule is a query that counts its bad rows; zero means passed. Store the result with a timestamp after every load, and you can see quality over time. Tools like dbt tests and Great Expectations do exactly this. Watch the NULLs: `method NOT IN (...)` is unknown for NULL, so the missing method must be tested separately.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "SELECT payment_id, order_id, CAST(method AS VARCHAR(20)) AS method, CAST(amount AS DECIMAL(14,2)) AS amount, status, paid_at\nINTO #payments\nFROM pay.payments\nWHERE paid_at >= '20260601';\nALTER TABLE #payments ALTER COLUMN method VARCHAR(20) NULL;\nUPDATE #payments SET amount = -amount WHERE payment_id % 97 = 0;\nUPDATE #payments SET amount = 0 WHERE payment_id % 89 = 0;\nUPDATE #payments SET method = NULL WHERE payment_id % 71 = 0;\nUPDATE #payments SET method = 'crypto' WHERE payment_id % 83 = 0;\nUPDATE #payments SET order_id = order_id + 100000 WHERE payment_id % 61 = 0;\nINSERT INTO #payments (payment_id, order_id, method, amount, status, paid_at)\nSELECT payment_id, order_id, method, amount, status, paid_at FROM #payments WHERE payment_id % 53 = 0;"
+     }
+    },
+    {
+     "id": "d11-s05",
+     "type": "sql",
+     "title": "Do the balances add up?",
+     "topic": "reconciliation of a balance with its history",
+     "brief": "Compare stored balances with the sum of transactions.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "The balance stored in `pay.wallets` must equal the sum of the wallet's `ok` transactions (plus: `topup`, `cashback`, `transfer_in`; minus: all other types). For some wallets it does not.\n\nReturn the wallets with a difference:\n\n- `wallet_id`\n- `stored_balance`, `calculated_balance` (0 when there are no transactions)\n- `difference`: stored minus calculated\n- largest absolute difference first, then `wallet_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Sum the signed amounts per wallet in a CTE.",
+      "LEFT JOIN it to the wallets and compare.",
+      "`ABS(...)` in the ORDER BY."
+     ],
+     "solution": "WITH moves AS (\n    SELECT wallet_id,\n           SUM(CASE WHEN txn_type IN ('topup', 'cashback', 'transfer_in') THEN amount ELSE -amount END) AS calculated\n    FROM pay.wallet_transactions\n    WHERE status = 'ok'\n    GROUP BY wallet_id\n)\nSELECT w.wallet_id,\n       w.balance AS stored_balance,\n       ISNULL(m.calculated, 0) AS calculated_balance,\n       w.balance - ISNULL(m.calculated, 0) AS difference\nFROM pay.wallets AS w\nLEFT JOIN moves AS m ON m.wallet_id = w.wallet_id\nWHERE w.balance <> ISNULL(m.calculated, 0)\nORDER BY ABS(w.balance - ISNULL(m.calculated, 0)) DESC, w.wallet_id;",
+     "explain": "Reconciliation is the daily bread of data engineers in banks: two independent ways to the same number. The LEFT JOIN includes wallets without any transaction, which should have a balance of 0. When the difference is a round amount, look for one missing or doubled transaction.",
+     "pg": "Identical with `COALESCE`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d11-s06",
+     "type": "sql",
+     "title": "What changed since yesterday?",
+     "topic": "EXCEPT to compare snapshots",
+     "brief": "Classify rows as new, changed or deleted.",
+     "minutes": 11,
+     "level": 3,
+     "ticket": "Two snapshots of a price list are ready, both with `product_id`, `price`, `is_active`: `#yesterday` and `#today`.\n\nReturn every product that differs:\n\n- `product_id`\n- `change_type`: `new` (only in today), `deleted` (only in yesterday) or `changed` (in both, but price or `is_active` differs)\n- sorted by `product_id`",
+     "starter": "-- #yesterday and #today are ready",
+     "hints": [
+      "`FULL JOIN` on `product_id` shows all three cases.",
+      "A price can be NULL, so `<>` alone is not reliable.",
+      "`EXISTS (SELECT t.price, t.is_active EXCEPT SELECT y.price, y.is_active)` is true when something differs."
+     ],
+     "solution": "SELECT COALESCE(t.product_id, y.product_id) AS product_id,\n       CASE WHEN y.product_id IS NULL THEN 'new'\n            WHEN t.product_id IS NULL THEN 'deleted'\n            ELSE 'changed'\n       END AS change_type\nFROM #today AS t\nFULL JOIN #yesterday AS y ON y.product_id = t.product_id\nWHERE y.product_id IS NULL\n   OR t.product_id IS NULL\n   OR EXISTS (SELECT t.price, t.is_active\n              EXCEPT\n              SELECT y.price, y.is_active)\nORDER BY product_id;",
+     "explain": "`EXISTS (SELECT a.x, a.y EXCEPT SELECT b.x, b.y)` is an elegant way to say \"any of these columns differs\", because EXCEPT treats two NULLs as equal. With `t.price <> y.price`, a price that changed from NULL to a number would be missed. In a warehouse, people often compare one hash over all columns instead.",
+     "pg": "`(t.price, t.is_active) IS DISTINCT FROM (y.price, y.is_active)`; SQL Server has `IS DISTINCT FROM` since 2022.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "SELECT product_id, CAST(price AS DECIMAL(12,2)) AS price, is_active INTO #yesterday FROM market.products WHERE product_id <= 80;\nALTER TABLE #yesterday ALTER COLUMN price DECIMAL(12,2) NULL;\nUPDATE #yesterday SET price = NULL WHERE product_id IN (11, 44);\nSELECT product_id, CAST(price AS DECIMAL(12,2)) AS price, is_active INTO #today FROM market.products WHERE product_id BETWEEN 4 AND 85;\nALTER TABLE #today ALTER COLUMN price DECIMAL(12,2) NULL;\nUPDATE #today SET price = NULL WHERE product_id IN (44, 60);\nUPDATE #today SET price = price + 500 WHERE product_id IN (7, 23, 58);"
+     }
+    },
+    {
+     "id": "d11-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Changes that never arrive",
+     "topic": "watermark column",
+     "brief": "Fix an incremental load that misses late updates.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "`#target` holds the orders loaded so far (`order_id`, `order_date`, `status`, `updated_at`). The query in the editor should find the rows of `stg.orders_feed` that are **newer than the last load**.\n\nUsers complain that status changes of older orders never arrive. Fix the query. Columns: `feed_id`, `order_id`, `status`, `updated_at`, sorted by `feed_id`.",
+     "starter": "SELECT feed_id, order_id, status, updated_at\nFROM stg.orders_feed\nWHERE order_date > (SELECT MAX(order_date) FROM #target)\nORDER BY feed_id;",
+     "hints": [
+      "Which column changes when an old order gets a new status?",
+      "Compare `updated_at` with the maximum of `updated_at`."
+     ],
+     "solution": "SELECT feed_id, order_id, status, updated_at\nFROM stg.orders_feed\nWHERE updated_at > (SELECT MAX(updated_at) FROM #target)\nORDER BY feed_id;",
+     "explain": "The business date (`order_date`) says when the order was placed, not when the row changed. An old order that is delivered today keeps its old `order_date` and is skipped forever. The watermark must use a column that grows with every change. In practice you also read a little overlap, for example the last hour again, because rows can be committed late; an idempotent upsert makes the overlap harmless.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "WITH v AS (\n    SELECT order_id, order_date, status, updated_at,\n           ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC, feed_id DESC) AS rn\n    FROM stg.orders_feed\n    WHERE batch_id <= 2\n)\nSELECT order_id, order_date, status, updated_at INTO #target FROM v WHERE rn = 1;"
+     }
+    },
+    {
+     "id": "d11-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Loads and restarts",
+     "topic": "full, incremental, idempotent",
+     "minutes": 4,
+     "ticket": "Four situations from real pipelines.",
+     "questions": [
+      {
+       "prompt": "A nightly job inserts yesterday's sales with a plain `INSERT ... SELECT`. It fails after the insert but before it reports success, and the scheduler runs it again. What happens?",
+       "type": "choice",
+       "options": [
+        "Yesterday's sales are in the table twice",
+        "The second run overwrites the first",
+        "SQL Server detects the repetition"
+       ],
+       "answer": 0,
+       "explain": "A plain INSERT is not idempotent. Delete the day first in the same transaction, or upsert by key."
+      },
+      {
+       "prompt": "Which change does an incremental load by `updated_at` **not** see?",
+       "type": "choice",
+       "options": [
+        "Rows deleted in the source",
+        "Rows with a changed status",
+        "New rows"
+       ],
+       "answer": 0,
+       "explain": "A deleted row is gone and cannot report a new time. Solutions: soft deletes (`is_deleted`), a periodic comparison of the keys, or change data capture (CDC)."
+      },
+      {
+       "prompt": "Source: 1,000 rows. 20 rejected, 15 duplicates removed. How many rows must the target have received?",
+       "type": "value",
+       "accept": [
+        "965"
+       ],
+       "explain": "1,000 - 20 - 15 = 965. This little equation (received = loaded + rejected + duplicates) belongs at the end of every load."
+      },
+      {
+       "prompt": "Why load raw text into a staging table instead of converting on the way in?",
+       "type": "choice",
+       "options": [
+        "A bad value cannot stop the load, and you can still see what was sent",
+        "Text takes less space",
+        "SQL Server cannot convert during an insert"
+       ],
+       "answer": 0,
+       "explain": "Staging separates \"receive\" from \"understand\". You can repeat the cleaning without asking for the file again."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: talking to a database",
+   "cheat": "```\nconn = pyodbc.connect(\"DRIVER={ODBC Driver 18 for SQL Server};SERVER=localhost\\\\SQLEXPRESS;\"\n                      \"DATABASE=DEForge;Trusted_Connection=yes;TrustServerCertificate=yes\")\ncur = conn.cursor()\ncur.execute(\"SELECT id, name FROM t WHERE region = ? AND qty > ?\", (9, 5))     # always with ?\nfor row in cur:                                                                  # row by row, low memory\n    print(row[0], row[1])\ncur.fetchone()   cur.fetchmany(1000)   cur.fetchall()\n\ncur.executemany(\"INSERT INTO t (id, name) VALUES (?, ?)\", rows)                  # many rows at once\nconn.commit()                                                                    # nothing is saved before this\nconn.rollback()                                                                  # undo since the last commit\ncur.rowcount                                                                     # rows changed by the last statement\n```\n\n- `sqlite3` in the browser tasks and `pyodbc` for SQL Server follow the same standard (DB-API). The code you write here works with both; only the connection differs.\n- With pyodbc, set `cur.fast_executemany = True` before a large `executemany`.\n- Pattern: `try` load, `commit`; `except` rollback, log, **raise again**.\n- Never build SQL with f-strings from data. Use `?`.",
+   "tasks": [
+    {
+     "id": "d11-p01",
+     "type": "python",
+     "title": "Rows into a table",
+     "topic": "executemany, parameters, commit",
+     "brief": "Load a list of dicts into a database table.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "In these tasks `conn` is a **sqlite3** connection. It works like pyodbc: cursors, `?` parameters, `commit`, `rollback`.\n\nWrite `load_products(conn, rows)`. Each row is a dict with `id`, `name`, `price`. Insert them into the existing table `products (id, name, price)`, commit, and return the number of rows in the **table** afterwards. Names may contain apostrophes.\n\nUse one `executemany` with parameters. An empty list is allowed.",
+     "starter": "def load_products(conn, rows):\n    pass",
+     "hints": [
+      "`cur.executemany(sql, list_of_tuples)`",
+      "Build the tuples in the order of the question marks.",
+      "`conn.commit()` before you count."
+     ],
+     "tests": [
+      {
+       "name": "inserts and counts",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL)')\nexpect(load_products(conn, [{'id': 1, 'name': 'Kettle', 'price': 100}, {'id': 2, 'name': \"Farg'ona cotton\", 'price': 50.5}]), 2, 'returned count')\nexpect(conn.execute('SELECT id, name, price FROM products ORDER BY id').fetchall(), [(1, 'Kettle', 100.0), (2, \"Farg'ona cotton\", 50.5)], 'rows in the table')"
+      },
+      {
+       "name": "really committed",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL)')\nload_products(conn, [{'id': 1, 'name': 'a', 'price': 1}])\nconn.rollback()\nexpect(conn.execute('SELECT COUNT(*) FROM products').fetchone()[0], 1, 'rows after a rollback')"
+      },
+      {
+       "name": "counts existing rows too, empty list",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL)')\nconn.execute(\"INSERT INTO products VALUES (9, 'old', 1)\")\nexpect(load_products(conn, []), 1, 'returned count')"
+      },
+      {
+       "name": "extra keys do not matter",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL)')\nexpect(load_products(conn, [{'price': 5, 'id': 3, 'color': 'red', 'name': 'x'}]), 1, 'returned count')"
+      }
+     ],
+     "solution": "def load_products(conn, rows):\n    cur = conn.cursor()\n    cur.executemany(\n        \"INSERT INTO products (id, name, price) VALUES (?, ?, ?)\",\n        [(row[\"id\"], row[\"name\"], row[\"price\"]) for row in rows],\n    )\n    conn.commit()\n    return cur.execute(\"SELECT COUNT(*) FROM products\").fetchone()[0]",
+     "explain": "The question marks keep data and code apart, so an apostrophe is just a character. Nothing is permanent before `commit`; a script that forgets it seems to work and leaves an empty table. `fetchone()` returns a tuple, even for a single value."
+    },
+    {
+     "id": "d11-p02",
+     "type": "python",
+     "title": "Money moves completely or not at all",
+     "topic": "transactions, rollback",
+     "brief": "Transfer between two accounts inside one transaction.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "The table `accounts (id, balance)` exists. Write `transfer(conn, source, target, amount)`:\n\n- subtract `amount` from the source and add it to the target, as **one** transaction\n- raise `ValueError` and change nothing when the amount is not positive, an account does not exist, or the source has too little money\n- if any database error occurs, roll back and let the error through\n- return the new balance of the source",
+     "starter": "def transfer(conn, source, target, amount):\n    pass",
+     "hints": [
+      "Frame: `try: ... conn.commit()` / `except Exception: conn.rollback(); raise`.",
+      "After the second UPDATE check `cur.rowcount == 1`.",
+      "`(source,)` is a tuple with one element; the comma is required."
+     ],
+     "tests": [
+      {
+       "name": "a normal transfer",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance REAL)')\nconn.executemany('INSERT INTO accounts VALUES (?, ?)', [(1, 100), (2, 5)]); conn.commit()\nexpect(transfer(conn, 1, 2, 30), 70.0, 'new balance of the source')\nconn.rollback()\nexpect(conn.execute('SELECT id, balance FROM accounts ORDER BY id').fetchall(), [(1, 70.0), (2, 35.0)], 'balances')"
+      },
+      {
+       "name": "too little money",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance REAL)')\nconn.executemany('INSERT INTO accounts VALUES (?, ?)', [(1, 10), (2, 5)]); conn.commit()\nexpect_raises(ValueError, lambda: transfer(conn, 1, 2, 11))\nexpect(conn.execute('SELECT balance FROM accounts ORDER BY id').fetchall(), [(10.0,), (5.0,)], 'balances')"
+      },
+      {
+       "name": "unknown target: nothing may change",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance REAL)')\nconn.execute('INSERT INTO accounts VALUES (1, 100)'); conn.commit()\nexpect_raises(ValueError, lambda: transfer(conn, 1, 99, 10))\nexpect(conn.execute('SELECT balance FROM accounts').fetchall(), [(100.0,)], 'balance of the source')"
+      },
+      {
+       "name": "bad amount",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance REAL)')\nconn.executemany('INSERT INTO accounts VALUES (?, ?)', [(1, 10), (2, 5)]); conn.commit()\nexpect_raises(ValueError, lambda: transfer(conn, 1, 2, 0))\nexpect_raises(ValueError, lambda: transfer(conn, 1, 2, -5))"
+      },
+      {
+       "name": "a database error in the second step undoes the first",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance REAL CHECK (balance <= 100))')\nconn.executemany('INSERT INTO accounts VALUES (?, ?)', [(1, 50), (2, 90)]); conn.commit()\nexpect_raises(sqlite3.IntegrityError, lambda: transfer(conn, 1, 2, 20))\nexpect(conn.execute('SELECT balance FROM accounts ORDER BY id').fetchall(), [(50.0,), (90.0,)], 'balances after the error')"
+      }
+     ],
+     "solution": "def transfer(conn, source, target, amount):\n    if amount <= 0:\n        raise ValueError(\"amount must be positive\")\n    cur = conn.cursor()\n    try:\n        row = cur.execute(\"SELECT balance FROM accounts WHERE id = ?\", (source,)).fetchone()\n        if row is None:\n            raise ValueError(\"unknown source account\")\n        if row[0] < amount:\n            raise ValueError(\"insufficient funds\")\n        cur.execute(\"UPDATE accounts SET balance = balance - ? WHERE id = ?\", (amount, source))\n        cur.execute(\"UPDATE accounts SET balance = balance + ? WHERE id = ?\", (amount, target))\n        if cur.rowcount != 1:\n            raise ValueError(\"unknown target account\")\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    return row[0] - amount",
+     "explain": "Everything between the first statement and `commit` belongs together. `except Exception: rollback; raise` is the standard frame: undo, then tell the caller. `cur.rowcount` reveals an UPDATE that hit no row, which is not an error for the database."
+    },
+    {
+     "id": "d11-p03",
+     "type": "python",
+     "title": "Read a big table in pages",
+     "topic": "keyset pagination, generators",
+     "brief": "Fetch changed rows in batches by key.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "The table `orders (id, updated_at, status)` is large. Write a generator `read_changes(conn, since, size)` that yields **lists** of up to `size` rows with `updated_at > since`:\n\n- rows are tuples `(id, updated_at, status)`, ordered by `updated_at`, then `id`\n- every page is a separate query with a `LIMIT`; do not use `OFFSET`, and do not load everything at once\n- several rows can have the same `updated_at`; none may be lost or repeated\n\nCondition for the next page: `updated_at > last_time OR (updated_at = last_time AND id > last_id)`.",
+     "starter": "def read_changes(conn, since, size):\n    yield",
+     "hints": [
+      "Remember `updated_at` and `id` of the last row of a page.",
+      "The first page has a simpler condition than the following ones.",
+      "Stop when a page is empty."
+     ],
+     "tests": [
+      {
+       "name": "pages",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE orders (id INTEGER, updated_at TEXT, status TEXT)')\nconn.executemany('INSERT INTO orders VALUES (?, ?, ?)', [(1, '2026-07-01', 'a'), (2, '2026-07-02', 'b'), (3, '2026-07-03', 'c'), (4, '2026-07-04', 'd')])\nexpect(list(read_changes(conn, '2026-07-01', 2)), [[(2, '2026-07-02', 'b'), (3, '2026-07-03', 'c')], [(4, '2026-07-04', 'd')]], 'pages')"
+      },
+      {
+       "name": "equal times across a page border",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE orders (id INTEGER, updated_at TEXT, status TEXT)')\nconn.executemany('INSERT INTO orders VALUES (?, ?, ?)', [(i, '2026-07-05', 'x') for i in (5, 3, 1, 4, 2)])\nexpect([[r[0] for r in page] for page in read_changes(conn, '2026-07-01', 2)], [[1, 2], [3, 4], [5]], 'ids per page')"
+      },
+      {
+       "name": "nothing new",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE orders (id INTEGER, updated_at TEXT, status TEXT)')\nexpect(list(read_changes(conn, '2026-01-01', 10)), [], 'pages')"
+      },
+      {
+       "name": "a full last page does not create an empty one",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE orders (id INTEGER, updated_at TEXT, status TEXT)')\nconn.executemany('INSERT INTO orders VALUES (?, ?, ?)', [(1, 'b', ''), (2, 'c', '')])\nexpect(len(list(read_changes(conn, 'a', 2))), 1, 'number of pages')"
+      },
+      {
+       "name": "no OFFSET, several small queries",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE orders (id INTEGER, updated_at TEXT, status TEXT)')\nconn.executemany('INSERT INTO orders VALUES (?, ?, ?)', [(i, 'b', '') for i in range(30)])\nseen = []\nconn.set_trace_callback(seen.append)\nlist(read_changes(conn, 'a', 10))\nselects = [s.upper() for s in seen if s.strip().upper().startswith('SELECT')]\nexpect_true(len(selects) >= 3 and all('LIMIT' in s for s in selects) and not any('OFFSET' in s for s in selects), 'expected at least three SELECTs with LIMIT and without OFFSET, got ' + str(len(selects)))"
+      }
+     ],
+     "solution": "def read_changes(conn, since, size):\n    last_time, last_id = since, None\n    while True:\n        if last_id is None:\n            condition, params = \"updated_at > ?\", (last_time,)\n        else:\n            condition, params = \"updated_at > ? OR (updated_at = ? AND id > ?)\", (last_time, last_time, last_id)\n        page = conn.execute(\n            f\"SELECT id, updated_at, status FROM orders WHERE {condition} ORDER BY updated_at, id LIMIT ?\",\n            (*params, size),\n        ).fetchall()\n        if not page:\n            return\n        yield page\n        last_id, last_time = page[-1][0], page[-1][1]",
+     "explain": "Keyset pagination continues after the last row it has seen, so page 1,000 is as fast as page 1. `OFFSET 999000` would make the database read and throw away 999,000 rows, and rows inserted in the meantime would shift the pages. In T-SQL, replace `LIMIT ?` by `TOP (?)`. The f-string contains only our own fixed text here, never data."
+    },
+    {
+     "id": "d11-p04",
+     "type": "python",
+     "title": "Insert, update or leave alone",
+     "topic": "upsert with counts",
+     "brief": "Synchronise rows and report what happened.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "The table `prices (product_id INTEGER PRIMARY KEY, price REAL)` exists. Write `sync_prices(conn, rows)` with `rows` as a list of tuples `(product_id, price)`:\n\n- unknown product: insert\n- known product with a different price: update\n- same price: do nothing\n- all in one transaction; return `{\"inserted\": .., \"updated\": .., \"unchanged\": ..}`\n- the same product may appear twice in `rows`; the **last** one counts, and the product is counted once",
+     "starter": "def sync_prices(conn, rows):\n    pass",
+     "hints": [
+      "`dict(list_of_pairs)` keeps the last value per key.",
+      "Read the current table into a dict and split the input into new and changed.",
+      "Two `executemany`, one `commit`."
+     ],
+     "tests": [
+      {
+       "name": "all three cases",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE prices (product_id INTEGER PRIMARY KEY, price REAL)')\nconn.executemany('INSERT INTO prices VALUES (?, ?)', [(1, 10), (2, 20)]); conn.commit()\nexpect(sync_prices(conn, [(1, 10), (2, 25), (3, 30)]), {'inserted': 1, 'updated': 1, 'unchanged': 1}, 'sync_prices(...)')\nconn.rollback()\nexpect(conn.execute('SELECT * FROM prices ORDER BY 1').fetchall(), [(1, 10.0), (2, 25.0), (3, 30.0)], 'table')"
+      },
+      {
+       "name": "running it twice changes nothing",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE prices (product_id INTEGER PRIMARY KEY, price REAL)')\nsync_prices(conn, [(1, 5), (2, 6)])\nexpect(sync_prices(conn, [(1, 5), (2, 6)]), {'inserted': 0, 'updated': 0, 'unchanged': 2}, 'second run')"
+      },
+      {
+       "name": "a product twice in the input",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE prices (product_id INTEGER PRIMARY KEY, price REAL)')\nexpect(sync_prices(conn, [(7, 1), (7, 2)]), {'inserted': 1, 'updated': 0, 'unchanged': 0}, 'counts')\nexpect(conn.execute('SELECT * FROM prices').fetchall(), [(7, 2.0)], 'table')"
+      },
+      {
+       "name": "empty input",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE prices (product_id INTEGER PRIMARY KEY, price REAL)')\nexpect(sync_prices(conn, []), {'inserted': 0, 'updated': 0, 'unchanged': 0}, 'counts')"
+      }
+     ],
+     "solution": "def sync_prices(conn, rows):\n    incoming = dict(rows)\n    current = dict(conn.execute(\"SELECT product_id, price FROM prices\"))\n    new = [(pid, price) for pid, price in incoming.items() if pid not in current]\n    changed = [(price, pid) for pid, price in incoming.items() if pid in current and current[pid] != price]\n    try:\n        conn.executemany(\"INSERT INTO prices (product_id, price) VALUES (?, ?)\", new)\n        conn.executemany(\"UPDATE prices SET price = ? WHERE product_id = ?\", changed)\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    return {\"inserted\": len(new), \"updated\": len(changed), \"unchanged\": len(incoming) - len(new) - len(changed)}",
+     "explain": "`dict(rows)` removes duplicates and keeps the last one. Comparing in Python is fine for small dimension tables. For millions of rows, load the input into a staging table and let the database do the comparison with one `MERGE`."
+    },
+    {
+     "id": "d11-p05",
+     "type": "python",
+     "kind": "fix",
+     "title": "The job that is always green",
+     "topic": "swallowed exceptions",
+     "brief": "Fix a loader that hides its failures.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "The scheduler shows the job as successful every night, but some days are missing. `run_step` swallows every error.\n\nFix it. `run_step(conn, sql, log)` executes one statement:\n\n- success: commit, append `\"ok\"` to `log`, return the number of changed rows\n- failure: roll back, append `\"failed: <error text>\"` to `log`, and let the **original exception** through",
+     "starter": "def run_step(conn, sql, log):\n    try:\n        cur = conn.execute(sql)\n        conn.commit()\n    except Exception:\n        pass\n    log.append(\"ok\")\n    return cur.rowcount",
+     "hints": [
+      "What does the scheduler see when the exception disappears?",
+      "In `except Exception as error:` roll back, log, then a bare `raise`."
+     ],
+     "tests": [
+      {
+       "name": "success",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)')\nlog = []\nexpect(run_step(conn, 'INSERT INTO t VALUES (1), (2)', log), 2, 'returned count')\nexpect(log, ['ok'], 'log')"
+      },
+      {
+       "name": "failure is passed on and logged",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)')\nconn.execute('INSERT INTO t VALUES (1)'); conn.commit()\nlog = []\nexpect_raises(sqlite3.IntegrityError, lambda: run_step(conn, 'INSERT INTO t VALUES (1)', log))\nexpect(len(log), 1, 'entries in the log')\nexpect_true(log[0].startswith('failed: ') and 'UNIQUE' in log[0], 'the log entry should start with \"failed: \" and contain the error text, got ' + repr(log[0]))"
+      },
+      {
+       "name": "open work is rolled back",
+       "code": "import sqlite3\nconn = sqlite3.connect(':memory:')\nconn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)')\nconn.commit()\nconn.execute('INSERT INTO t VALUES (5)')\ntry: run_step(conn, 'INSERT INTO nowhere VALUES (1)', [])\nexcept sqlite3.OperationalError: pass\nexpect(conn.execute('SELECT COUNT(*) FROM t').fetchone()[0], 0, 'rows after the failure')"
+      }
+     ],
+     "solution": "def run_step(conn, sql, log):\n    try:\n        cur = conn.execute(sql)\n        conn.commit()\n    except Exception as error:\n        conn.rollback()\n        log.append(f\"failed: {error}\")\n        raise\n    log.append(\"ok\")\n    return cur.rowcount",
+     "explain": "`except: pass` is the most expensive line in data engineering: the pipeline reports success, and somebody finds the missing days three weeks later. Catch an error only if you can handle it. Logging it is not handling it, so raise it again and let the job fail loudly."
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d11-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "Describe the steps of a typical ETL process you have built.",
+       "a": "I extract the source into a staging table without changing anything, so that I can repeat every later step. Then I profile and standardise: trim, one format for dates and phones, a mapping table for names. I validate against rules and write rejected rows with a reason into a separate table.\n\nI deduplicate by the business key, upsert into the target in one transaction, and finally reconcile: received = loaded + rejected + duplicates. The run is written to a log table with counts and times.",
+       "topic": "etl"
+      },
+      {
+       "q": "What is the difference between a full and an incremental load?",
+       "a": "A full load reads and replaces everything. It is simple and corrects old errors by itself, but the time grows with the table. An incremental load moves only rows changed since the last run, found by a watermark such as `updated_at` or by change data capture.\n\nIncremental is faster but needs a reliable change column, handles deletes separately and must be safe to repeat. I often combine both: incremental every hour, a full comparison once a week.",
+       "topic": "etl"
+      },
+      {
+       "q": "How do you check the quality of data you have loaded?",
+       "a": "I look at five things: completeness (row counts, missing values), uniqueness of the key, validity (formats, ranges, allowed values), consistency between tables (every order has a customer, sums agree), and freshness (how old is the newest row).\n\nEach check is a query that counts bad rows. The results go into a table, and critical failures stop the pipeline instead of only sending a mail.",
+       "topic": "data quality"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "project",
+   "title": "Project in VS Code",
+   "intro": "Work like at the office: your own folder, your own script, a real database.",
+   "tasks": [
+    {
+     "id": "d11-x01",
+     "type": "project",
+     "lang": "python",
+     "title": "Project: load exchange rates",
+     "topic": "pyodbc, parsing, upsert, rejects",
+     "brief": "A loader in VS Code: a CSV file into SQL Server, with rejects and upserts.",
+     "minutes": 40,
+     "ticket": "Now you leave the browser. In **VS Code**, write a script that loads a messy file with exchange rates into your real SQL Server.\n\n1. Create a folder, for example `de-forge-projects/rates`, and download `rates.csv` into it (button on the right).\n2. Write `load_rates.py`. `pyodbc` is already installed, because the bridge needs it. Your server name is shown on the **System check** page.\n3. The script creates the table if it does not exist:\n\n```\nlab.currency_rates (rate_date DATE, currency CHAR(3), rate DECIMAL(12,4), PRIMARY KEY (rate_date, currency))\n```\n\n**Rules for the file** (separator `;`):\n\n- dates come as `2026-06-01` or `01.06.2026`; impossible dates are rejected\n- the currency may have spaces and lower-case letters; an empty one is rejected\n- the rate may use a decimal comma; it must be a number above 0\n- the same date and currency can appear twice: the **later line** in the file wins\n- print every rejected line with its line number and a reason, and at the end a summary: read, loaded, rejected\n\n**The script must be able to run twice** without errors and without duplicates.",
+     "files": {
+      "rates.csv": "date;currency;rate\n01.06.2026; usd ;12645,18\n2026-06-01;EUR;14216.79\n2026-06-01;RUB;158.94\n2026-06-02;USD;12641.71\n2026-06-02;EUR;14217.68\n2026-06-02;RUB;159,05\n2026-06-03;USD;12609.82\n03.06.2026;EUR;14219.03\n2026-06-03;RUB;159.22\n2026-06-04;USD;12639.38\n2026-06-04;EUR;14172,86\n2026-06-04; rub ;158.97\n2026-06-05;USD;12597.99\n2026-06-05;EUR;n/a\n05.06.2026;RUB;159.22\n2026-06-08;USD;12518,52\n2026-06-08;EUR;14279.21\n2026-06-08;RUB;158.81\n2026-06-09;USD;12487.49\n2026-06-09;EUR;14249.73\n2026-06-09;RUB;158,21\n10.06.2026;USD;12483.89\n2026-06-10; eur ;14242.95\n2026-06-10;RUB;158.64\n2026-06-11;USD;12485.80\n2026-06-11;EUR;14258,94\n2026-06-11;RUB;158.64\n2026-06-12;USD;12502.03\n12.06.2026;EUR;14254.07\n2026-06-12;;158.36\n2026-06-15;USD;12551,45\n2026-06-15;EUR;14240.31\n2026-06-15;RUB;158.79\n2026-06-16; usd ;12541.45\n2026-06-16;EUR;14279.79\n16.06.2026;RUB;158,65\n2026-06-17;USD;12587.41\n2026-06-17;EUR;14319.47\n2026-06-17;RUB;n/a\n2026-06-18;USD;12558.18\n2026-06-18;EUR;14366,47\n2026-06-18;RUB;157.98\n19.06.2026;USD;12606.44\n2026-06-19;EUR;14354.68\n2026-06-19; rub ;157.44\n2026-06-22;USD;12603,78\n2026-06-22;EUR;14323.48\n2026-06-22;RUB;-157.41\n2026-06-23;USD;12563.55\n23.06.2026;EUR;14273.05\n2026-06-23;RUB;157,78\n2026-06-24;USD;12531.15\n2026-06-31;EUR;14279.82\n2026-06-24;RUB;157.71\n2026-06-25;USD;12500.14\n2026-06-25; eur ;14306,31\n25.06.2026;RUB;157.24\n2026-06-26;USD;12514.51\n2026-06-26;EUR;14262.42\n2026-06-26;RUB;157.14\n2026-06-29;USD;12487,10\n2026-06-29;EUR;14201.82\n2026-06-29;RUB;158.67\n30.06.2026;USD;12501.27\n2026-06-30;EUR;14156.41\n2026-06-30;RUB;159,29\n2026-06-03;USD;12700.00\n2026-06-17;EUR;14300,50"
+     },
+     "hints": [
+      "Start small: connect and run `SELECT @@VERSION`. Only then continue.",
+      "Put parsing into a function that raises `ValueError` with a reason, and catch it in the loop over the lines.",
+      "Collect the rows in a dict with the key `(date, currency)`. Then a later line replaces an earlier one automatically.",
+      "To be able to run twice: delete the keys you are about to insert, in the same transaction, or use MERGE."
+     ],
+     "solution": "import csv\nfrom datetime import datetime\nfrom decimal import Decimal, InvalidOperation\nfrom pathlib import Path\n\nimport pyodbc\n\nSERVER = r\"localhost\\SQLEXPRESS\"          # see the System check page\nCONNECTION = (\n    \"DRIVER={ODBC Driver 18 for SQL Server};\"\n    f\"SERVER={SERVER};DATABASE=DEForge;Trusted_Connection=yes;TrustServerCertificate=yes\"\n)\n\nCREATE_TABLE = '''\nIF OBJECT_ID('lab.currency_rates') IS NULL\n    CREATE TABLE lab.currency_rates (\n        rate_date DATE NOT NULL,\n        currency CHAR(3) NOT NULL,\n        rate DECIMAL(12,4) NOT NULL,\n        CONSTRAINT pk_currency_rates PRIMARY KEY (rate_date, currency)\n    );\n'''\n\n\ndef parse_date(text):\n    for fmt in (\"%Y-%m-%d\", \"%d.%m.%Y\"):\n        try:\n            return datetime.strptime(text.strip(), fmt).date()\n        except ValueError:\n            continue\n    raise ValueError(f\"bad date {text!r}\")\n\n\ndef parse_line(row):\n    day = parse_date(row[\"date\"])\n    currency = row[\"currency\"].strip().upper()\n    if len(currency) != 3:\n        raise ValueError(f\"bad currency {row['currency']!r}\")\n    try:\n        rate = Decimal(row[\"rate\"].strip().replace(\",\", \".\"))\n    except InvalidOperation:\n        raise ValueError(f\"bad rate {row['rate']!r}\") from None\n    if rate <= 0:\n        raise ValueError(f\"rate must be positive, got {rate}\")\n    return day, currency, rate\n\n\ndef read_rates(path):\n    rates, rejected, total = {}, 0, 0\n    with open(path, newline=\"\", encoding=\"utf-8\") as fh:\n        for line_no, row in enumerate(csv.DictReader(fh, delimiter=\";\"), start=2):\n            total += 1\n            try:\n                day, currency, rate = parse_line(row)\n            except ValueError as error:\n                rejected += 1\n                print(f\"line {line_no}: {error}\")\n                continue\n            rates[day, currency] = rate          # a later line replaces an earlier one\n    return rates, rejected, total\n\n\ndef load(rates):\n    rows = [(day, currency, rate) for (day, currency), rate in rates.items()]\n    conn = pyodbc.connect(CONNECTION)\n    try:\n        cur = conn.cursor()\n        cur.execute(CREATE_TABLE)\n        cur.executemany(\"DELETE FROM lab.currency_rates WHERE rate_date = ? AND currency = ?\", [row[:2] for row in rows])\n        cur.executemany(\"INSERT INTO lab.currency_rates (rate_date, currency, rate) VALUES (?, ?, ?)\", rows)\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    finally:\n        conn.close()\n\n\nif __name__ == \"__main__\":\n    rates, rejected, total = read_rates(Path(__file__).with_name(\"rates.csv\"))\n    load(rates)\n    print(f\"read {total}, loaded {len(rates)}, rejected {rejected}\")",
+     "explain": "Compare your version with the reference. Good signs: small functions for parsing, the database code in one place, parameters everywhere, one transaction, and a summary at the end. `Decimal` keeps money exact, where `float` would add tiny errors. Delete-then-insert by key makes the script safe to run twice. Keep this project: with a short README it is a presentable piece for your GitHub profile.",
+     "check": {
+      "kind": "expect",
+      "verify": "SELECT currency, COUNT(*) AS days, MIN(rate_date) AS first_day, MAX(rate_date) AS last_day, SUM(rate) AS sum_of_rates\nFROM lab.currency_rates\nGROUP BY currency\nORDER BY currency;",
+      "expected": {
+       "columns": [
+        "currency",
+        "days",
+        "first_day",
+        "last_day",
+        "sum_of_rates"
+       ],
+       "rows": [
+        [
+         "EUR",
+         20,
+         "2026-06-01",
+         "2026-06-30",
+         "285176.5000"
+        ],
+        [
+         "RUB",
+         19,
+         "2026-06-01",
+         "2026-06-30",
+         "3010.3900"
+        ],
+        [
+         "USD",
+         22,
+         "2026-06-01",
+         "2026-06-30",
+         "276248.4200"
+        ]
+       ]
+      },
+      "ordered": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Ticket of the day",
+   "intro": "One long ticket that combines everything from today.",
+   "tasks": [
+    {
+     "id": "d11-b01",
+     "type": "sql",
+     "title": "Clean customers with reasons",
+     "topic": "staging to target, rejects, mapping, deduplication",
+     "brief": "The whole cleaning step for the raw customer table.",
+     "minutes": 24,
+     "level": 3,
+     "ticket": "Turn `stg.customers_raw` into a clean table. Three empty or filled temp tables are ready:\n\n```\n#customers (raw_id, full_name, phone, email, region_name)     -- target\n#rejects   (raw_id, reason)\n#city_alias (alias, region_name)                               -- the mapping from before\n```\n\n**Clean**\n\n- `full_name`: trimmed, inner runs of spaces squeezed into one, upper case. Tip: `REPLACE(REPLACE(REPLACE(x, ' ', '<>'), '><', ''), '<>', ' ')`\n- `phone`: `+998` plus 9 digits by the known rule, otherwise NULL\n- `email`: trimmed, lower case; NULL unless it matches `%_@_%._%` and contains no space\n- `region_name` through the mapping\n\n**Reject** rows without a valid phone **and** without a valid e-mail, with the reason `no contact`.\n\n**Deduplicate** the rest: per valid phone keep the row with the latest `loaded_at` (ties: higher `raw_id`); the others go to `#rejects` with the reason `duplicate`. Rows without a phone but with a valid e-mail are all kept.\n\nEvery raw row must end up in exactly one of the two tables.",
+     "starter": "-- fill #customers and #rejects",
+     "hints": [
+      "Step 1: a `#work` table with all cleaned columns (`SELECT ... INTO #work`).",
+      "Step 2: insert the two kinds of rejects.",
+      "Step 3: insert everything from `#work` that is not in `#rejects`.",
+      "Number duplicates only among rows with a phone. NULL phones would otherwise form one big group."
+     ],
+     "solution": "WITH stripped AS (\n    SELECT raw_id, loaded_at, full_name, city,\n           REPLACE(TRANSLATE(phone, '+-()', '    '), ' ', '') AS digits,\n           LOWER(TRIM(email)) AS email_text\n    FROM stg.customers_raw\n)\nSELECT s.raw_id,\n       s.loaded_at,\n       UPPER(REPLACE(REPLACE(REPLACE(TRIM(s.full_name), ' ', '<>'), '><', ''), '<>', ' ')) AS full_name,\n       CASE WHEN LEN(s.digits) = 9 THEN '+998' + s.digits\n            WHEN LEN(s.digits) = 12 AND LEFT(s.digits, 3) = '998' THEN '+' + s.digits\n       END AS phone,\n       CASE WHEN s.email_text LIKE '%_@_%._%' AND s.email_text NOT LIKE '% %' THEN s.email_text END AS email,\n       a.region_name\nINTO #work\nFROM stripped AS s\nLEFT JOIN #city_alias AS a ON a.alias = LOWER(TRIM(s.city));\n\nINSERT INTO #rejects (raw_id, reason)\nSELECT raw_id, 'no contact'\nFROM #work\nWHERE phone IS NULL AND email IS NULL;\n\nINSERT INTO #rejects (raw_id, reason)\nSELECT x.raw_id, 'duplicate'\nFROM (SELECT raw_id,\n             ROW_NUMBER() OVER (PARTITION BY phone ORDER BY loaded_at DESC, raw_id DESC) AS rn\n      FROM #work\n      WHERE phone IS NOT NULL) AS x\nWHERE x.rn > 1;\n\nINSERT INTO #customers (raw_id, full_name, phone, email, region_name)\nSELECT w.raw_id, w.full_name, w.phone, w.email, w.region_name\nFROM #work AS w\nWHERE NOT EXISTS (SELECT 1 FROM #rejects AS r WHERE r.raw_id = w.raw_id);",
+     "explain": "Standardise once into a work table, then make decisions on clean columns: first the rejects, then the duplicates, then everything that is left. Because the last INSERT takes \"all that are not rejected\", the control equation raw = clean + rejects holds by construction. This task contains most of what a junior data engineer does in the first months.",
+     "pg": "`regexp_replace(trim(full_name), '\\s+', ' ', 'g')` squeezes the spaces.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT 'clean' AS part, raw_id, full_name AS a, phone AS b, email AS c, region_name AS d FROM #customers\nUNION ALL\nSELECT 'reject', raw_id, reason, NULL, NULL, NULL FROM #rejects\nORDER BY part, raw_id;",
+      "setup": "     CREATE TABLE #customers (raw_id INT NOT NULL PRIMARY KEY, full_name NVARCHAR(120) NOT NULL, phone VARCHAR(20) NULL, email VARCHAR(120) NULL, region_name NVARCHAR(60) NULL);\n     CREATE TABLE #rejects (raw_id INT NOT NULL, reason VARCHAR(20) NOT NULL);\n\nCREATE TABLE #city_alias (alias NVARCHAR(40) NOT NULL PRIMARY KEY, region_name NVARCHAR(60) NOT NULL);\nINSERT INTO #city_alias (alias, region_name)\nVALUES (N'tashkent', N'Tashkent City'), (N'toshkent', N'Tashkent City'),\n       (N'samarkand', N'Samarkand'), (N'samarqand', N'Samarkand'),\n       (N'bukhara', N'Bukhara'), (N'buxoro', N'Bukhara'),\n       (N'fergana', N'Fergana'), (N'farg''ona', N'Fergana'),\n       (N'andijan', N'Andijan'), (N'andijon', N'Andijan'),\n       (N'namangan', N'Namangan'),\n       (N'khiva', N'Khorezm'), (N'xiva', N'Khorezm'),\n       (N'nukus', N'Karakalpakstan');",
+      "ordered": true
+     }
+    }
+   ]
+  }
+ ]
+}

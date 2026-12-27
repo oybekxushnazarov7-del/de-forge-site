@@ -1,0 +1,603 @@
+{
+ "id": "d07",
+ "title": "Dates, strings and classes",
+ "intro": "The last block of the first week: safe conversions, calendars and your first real classes. At the end waits the week checkpoint, a timed exam over everything so far.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: dates and text",
+   "cheat": "```\nCAST(order_date AS DATE)                          -- cut off the time\nDATEADD(MONTH, 1, d)     DATEDIFF(DAY, a, b)\nEOMONTH(d)               DATEFROMPARTS(2026, 6, 1)\nDATEADD(DAY, 1, EOMONTH(d, -1))                   -- first day of the month\nDATETRUNC(MONTH, d)                               -- the same, SQL Server 2022 and later\n\nTRY_CAST('abc' AS INT)                            -- NULL instead of an error\nTRY_CONVERT(DATE, '17.05.1990', 104)              -- 104 = dd.mm.yyyy, 23 = yyyy-mm-dd, 111 = yyyy/mm/dd\nCONVERT(VARCHAR(10), d, 104)                      -- date to text\nSTRING_AGG(name, ', ') WITHIN GROUP (ORDER BY name)\nSTRING_SPLIT('a,b,c', ',')                        -- a table with the column value\nTRANSLATE(x, '()-', '   ')                        -- replaces character by character\nTRIM(x)   LOWER(x)   LEN(x)   LEFT(x, 3)   RIGHT(x, 9)   SUBSTRING(x, 2, 4)   CHARINDEX('@', x)\nCONCAT(a, ' ', b)                                 -- treats NULL as an empty text\n```\n\n- `DATEDIFF` counts **boundaries crossed**, not full units: from 31 December to 1 January is one YEAR.\n- Keep dates as dates until the last step. Text dates sort alphabetically and compare wrongly.\n- A calendar table answers questions about weekends, holidays and missing days far more simply than formulas do.\n- Weekday functions depend on the server setting `DATEFIRST`. A calendar column does not.",
+   "tasks": [
+    {
+     "id": "d07-s01",
+     "type": "sql",
+     "title": "Which weekday sells best?",
+     "topic": "calendar table, averages per weekday",
+     "brief": "Average number of orders per weekday in 2026.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Logistics plans shifts by weekday. For the period **1 January to 30 June 2026**:\n\n- `weekday_name`\n- `days`: how many such weekdays the period has\n- `orders`: number of orders placed on them\n- `orders_per_day`: average per day, rounded to 1 decimal\n- sorted from Monday to Sunday (`weekday_no` in `core.calendar`: 1 = Monday)\n\nDays without orders must count as days.",
+     "starter": "-- Your query",
+     "hints": [
+      "Start from the calendar and LEFT JOIN the orders of each day.",
+      "After the join a day appears once per order, so count distinct `date_key` values for the days."
+     ],
+     "solution": "SELECT c.weekday_name,\n       COUNT(DISTINCT c.date_key) AS days,\n       COUNT(o.order_id) AS orders,\n       CAST(ROUND(1.0 * COUNT(o.order_id) / COUNT(DISTINCT c.date_key), 1) AS DECIMAL(6,1)) AS orders_per_day\nFROM core.calendar AS c\nLEFT JOIN market.orders AS o\n       ON o.order_date >= c.date_key\n      AND o.order_date <  DATEADD(DAY, 1, c.date_key)\nWHERE c.date_key >= '20260101'\n  AND c.date_key <= '20260630'\nGROUP BY c.weekday_no, c.weekday_name\nORDER BY c.weekday_no;",
+     "explain": "Total orders per weekday alone would mislead, because the period may contain more Mondays than Tuesdays. Joining on a range (`>= day` and `< next day`) keeps the `order_date` column free of functions, which lets an index work. `DATENAME(WEEKDAY, ...)` would also give the name, but its language and the week start depend on the server.",
+     "pg": "Identical apart from the date step: `c.date_key + 1`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s02",
+     "type": "sql",
+     "title": "Working days per month",
+     "topic": "date parts, conditional sums",
+     "brief": "First day, last day and working days of each month.",
+     "minutes": 7,
+     "level": 1,
+     "ticket": "Payroll needs an overview for the first half of **2026** (January to June), taken from `core.calendar`. A **working day** is neither a weekend nor a holiday.\n\n- `month_no`, `month_name`\n- `first_day`, `last_day`\n- `working_days`\n- sorted by `month_no`",
+     "starter": "-- Your query",
+     "hints": [
+      "Conditional counting: `SUM(CASE WHEN ... THEN 1 ELSE 0 END)`.",
+      "Both flags must be 0."
+     ],
+     "solution": "SELECT month_no,\n       month_name,\n       MIN(date_key) AS first_day,\n       MAX(date_key) AS last_day,\n       SUM(CASE WHEN is_weekend = 0 AND is_holiday = 0 THEN 1 ELSE 0 END) AS working_days\nFROM core.calendar\nWHERE year_no = 2026\n  AND month_no <= 6\nGROUP BY month_no, month_name\nORDER BY month_no;",
+     "explain": "Holidays move and depend on the country, so no formula can know them. A calendar table (a \"date dimension\" in a warehouse) stores such facts once, and every report uses the same definition.",
+     "pg": "Identical; if the flags are BOOLEAN, use `COUNT(*) FILTER (WHERE NOT is_weekend AND NOT is_holiday)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s03",
+     "type": "sql",
+     "title": "Working days to deliver",
+     "topic": "correlated count on a calendar",
+     "brief": "Delivery time in working days, not calendar days.",
+     "minutes": 11,
+     "level": 3,
+     "ticket": "The courier contract counts **working days**. For orders delivered to region **3** that were placed in **May 2026** and have a `delivered_at` value:\n\n- `order_id`\n- `order_day`, `delivered_day` (dates without time)\n- `calendar_days`: difference in days\n- `working_days`: number of working days **after** the order day, **up to and including** the delivery day\n- sorted by `working_days` from high to low, then `order_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "For one order, how many calendar rows lie between the two dates and are working days? Write that query first with fixed dates.",
+      "Then put it into the SELECT as a correlated subquery."
+     ],
+     "solution": "SELECT o.order_id,\n       CAST(o.order_date AS DATE) AS order_day,\n       CAST(o.delivered_at AS DATE) AS delivered_day,\n       DATEDIFF(DAY, o.order_date, o.delivered_at) AS calendar_days,\n       (SELECT COUNT(*)\n        FROM core.calendar AS c\n        WHERE c.date_key > CAST(o.order_date AS DATE)\n          AND c.date_key <= CAST(o.delivered_at AS DATE)\n          AND c.is_weekend = 0\n          AND c.is_holiday = 0) AS working_days\nFROM market.orders AS o\nWHERE o.delivery_region_id = 3\n  AND o.order_date >= '20260501'\n  AND o.order_date <  '20260601'\n  AND o.delivered_at IS NOT NULL\nORDER BY working_days DESC, o.order_id;",
+     "explain": "Counting rows of the calendar between two dates replaces a page of weekday arithmetic, and it respects holidays. A scalar subquery in SELECT is fine here: it returns exactly one number per order. In a big table you would precompute a running number of working days in the calendar and subtract two values.",
+     "pg": "`o.delivered_at::date - o.order_date::date` gives the calendar days.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s04",
+     "type": "sql",
+     "title": "One line per seller",
+     "topic": "STRING_AGG",
+     "brief": "Collapse rows into a comma-separated list.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For sellers based in **Samarkand** (`region_id = 6`), show the categories they sell in as one text:\n\n- `seller_name`\n- `categories`: distinct category names of their **active** products, in alphabetical order, separated by `, `\n- `category_count`\n- sorted by `category_count` from high to low, then `seller_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "First reduce to distinct pairs of seller and category.",
+      "`STRING_AGG(category_name, ', ') WITHIN GROUP (ORDER BY category_name)`"
+     ],
+     "solution": "WITH seller_categories AS (\n    SELECT DISTINCT s.seller_id, s.seller_name, c.category_name\n    FROM market.sellers AS s\n    JOIN market.products AS p ON p.seller_id = s.seller_id\n    JOIN market.categories AS c ON c.category_id = p.category_id\n    WHERE s.region_id = 6\n      AND p.is_active = 1\n)\nSELECT seller_name,\n       STRING_AGG(category_name, ', ') WITHIN GROUP (ORDER BY category_name) AS categories,\n       COUNT(*) AS category_count\nFROM seller_categories\nGROUP BY seller_id, seller_name\nORDER BY category_count DESC, seller_name;",
+     "explain": "`STRING_AGG` is an aggregate like SUM, but for text. It has no DISTINCT option in SQL Server, so remove duplicates in a step before. The result is good for people to read. For further processing, keep the values in separate rows.",
+     "pg": "`STRING_AGG(DISTINCT category_name, ', ' ORDER BY category_name)` does it in one step.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s05",
+     "type": "sql",
+     "title": "Three date formats in one column",
+     "topic": "TRY_CONVERT, LIKE patterns",
+     "brief": "Convert text dates safely and measure the damage.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "`stg.customers_raw.birth_date` is text in three formats, plus rubbish: `1988-05-26`, `04.03.1968`, `1970/09/26`, `unknown`, empty, NULL.\n\nConvert it to a real date without errors and report per `source_system`:\n\n- `source_system`\n- `total_rows`\n- `valid_dates`: rows whose value could be converted\n- `oldest`, `youngest`: the smallest and the largest converted date\n- sorted by `source_system`\n\nRecognise the format first (with `LIKE`), then convert with the matching style: 23 for `yyyy-mm-dd`, 104 for `dd.mm.yyyy`, 111 for `yyyy/mm/dd`.",
+     "starter": "-- Your query",
+     "hints": [
+      "`LIKE '[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'` describes `dd.mm.yyyy`.",
+      "One CASE with three WHEN branches; everything else becomes NULL.",
+      "`COUNT(column)` ignores NULLs, so it counts the valid dates."
+     ],
+     "solution": "WITH converted AS (\n    SELECT source_system,\n           CASE WHEN birth_date LIKE '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN TRY_CONVERT(DATE, birth_date, 23)\n                WHEN birth_date LIKE '[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]' THEN TRY_CONVERT(DATE, birth_date, 104)\n                WHEN birth_date LIKE '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]' THEN TRY_CONVERT(DATE, birth_date, 111)\n           END AS birth_day\n    FROM stg.customers_raw\n)\nSELECT source_system,\n       COUNT(*) AS total_rows,\n       COUNT(birth_day) AS valid_dates,\n       MIN(birth_day) AS oldest,\n       MAX(birth_day) AS youngest\nFROM converted\nGROUP BY source_system\nORDER BY source_system;",
+     "explain": "`CONVERT` would stop the whole query at the first bad value; `TRY_CONVERT` returns NULL and lets you count the damage. Checking the pattern first avoids guessing: without it, `04.03.1968` could be read as 4 March or as 3 April, depending on the style and the server language. This is the SQL version of `parse_date` from day 3.",
+     "pg": "PostgreSQL has no TRY_CONVERT. Test the text with a regular expression (`~`) and convert with `to_date(birth_date, 'DD.MM.YYYY')`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s06",
+     "type": "sql",
+     "title": "One phone format",
+     "topic": "TRANSLATE, REPLACE, RIGHT",
+     "brief": "Normalise phone numbers written in many ways.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Phones in `stg.customers_raw` look like `93-712-83-90`, `(91) 473-11-35`, `998 91 693 00 59`, `+998 (97) 035 69 21` or `8970356921`.\n\nRule: remove spaces, `+`, `-`, `(` and `)`. If **12 digits starting with 998** or exactly **9 digits** remain, the phone is `+998` plus the last 9 digits. Otherwise it is not usable and must be NULL.\n\nReturn the rows with `raw_id <= 60`:\n\n- `raw_id`, `phone` (as it is), `phone_clean`\n- sorted by `raw_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "`TRANSLATE(phone, '+-()', '    ')` turns the four characters into spaces.",
+      "Then remove all spaces and look at the length."
+     ],
+     "solution": "WITH stripped AS (\n    SELECT raw_id, phone,\n           REPLACE(TRANSLATE(phone, '+-()', '    '), ' ', '') AS digits\n    FROM stg.customers_raw\n    WHERE raw_id <= 60\n)\nSELECT raw_id,\n       phone,\n       CASE WHEN LEN(digits) = 12 AND LEFT(digits, 3) = '998' THEN '+' + digits\n            WHEN LEN(digits) = 9 THEN '+998' + digits\n       END AS phone_clean\nFROM stripped\nORDER BY raw_id;",
+     "explain": "`TRANSLATE` swaps several characters in one call (both lists must have the same length), then a single `REPLACE` removes the spaces. Clean in small named steps: strip, judge, format. A `CASE` without `ELSE` returns NULL, exactly what an unusable value should be.",
+     "pg": "`regexp_replace(phone, '\\D', '', 'g')` removes everything that is not a digit.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "January, October, November ...",
+     "topic": "sorting text instead of dates",
+     "brief": "Fix a report that sorts its months in a strange order.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "The monthly sign-up report of **2025** should run from January to December. Its rows come out in the wrong order.\n\nFix it. Columns: `month_label` (like `01.2025`) and `signups`. Do not change the format of the label.",
+     "starter": "SELECT CONCAT(RIGHT('0' + CAST(MONTH(signup_date) AS VARCHAR(2)), 2), '.', YEAR(signup_date)) AS month_label,\n       COUNT(*) AS signups\nFROM core.customers\nWHERE signup_date >= '20250101'\n  AND signup_date <  '20260101'\nGROUP BY YEAR(signup_date), MONTH(signup_date), DATENAME(MONTH, signup_date)\nORDER BY DATENAME(MONTH, signup_date);",
+     "hints": [
+      "Look at the ORDER BY: what type is it sorting?",
+      "Group and sort by `YEAR(signup_date), MONTH(signup_date)`."
+     ],
+     "solution": "SELECT CONCAT(RIGHT('0' + CAST(MONTH(signup_date) AS VARCHAR(2)), 2), '.', YEAR(signup_date)) AS month_label,\n       COUNT(*) AS signups\nFROM core.customers\nWHERE signup_date >= '20250101'\n  AND signup_date <  '20260101'\nGROUP BY YEAR(signup_date), MONTH(signup_date)\nORDER BY YEAR(signup_date), MONTH(signup_date);",
+     "explain": "The query sorted by the month **name**, which is text: April, August, December ... Sort by the real year and month numbers and use the label for display only. As a rule, format at the very end and never sort or join on formatted text.",
+     "pg": "`TO_CHAR(signup_date, 'MM.YYYY')` builds the label.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Date traps",
+     "topic": "DATEDIFF, EOMONTH, LEN",
+     "minutes": 3,
+     "ticket": "Three one-liners from real bug reports.",
+     "questions": [
+      {
+       "prompt": "What does `DATEDIFF(YEAR, '20251231', '20260101')` return?",
+       "type": "value",
+       "accept": [
+        "1"
+       ],
+       "explain": "It counts year boundaries, and one was crossed, although only a day has passed. Never use it alone to calculate an age."
+      },
+      {
+       "prompt": "What does `EOMONTH('20260215')` return? Write it as yyyy-mm-dd.",
+       "type": "value",
+       "accept": [
+        "2026-02-28",
+        "20260228"
+       ],
+       "explain": "The last day of the month. 2026 is not a leap year."
+      },
+      {
+       "prompt": "`signup_date` is a DATE. Which filter finds all sign-ups of March 2026 and can use an index on the column?",
+       "type": "choice",
+       "options": [
+        "signup_date >= '20260301' AND signup_date < '20260401'",
+        "MONTH(signup_date) = 3 AND YEAR(signup_date) = 2026",
+        "FORMAT(signup_date, 'yyyy-MM') = '2026-03'"
+       ],
+       "answer": 0,
+       "explain": "A function around the column has to be calculated for every row, so the index order is useless. The half-open range compares the plain column."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: classes",
+   "cheat": "```\nfrom dataclasses import dataclass, field\n\n@dataclass\nclass Product:\n    sku: str\n    price: float\n    tags: list[str] = field(default_factory=list)      # never tags: list = []\n\n    @property                                           # used like an attribute: product.is_cheap\n    def is_cheap(self) -> bool:\n        return self.price < 10_000\n\n    @classmethod                                        # another way to build one: Product.from_row(...)\n    def from_row(cls, row):\n        return cls(row[\"sku\"], float(row[\"price\"]))\n\nclass Wallet:\n    def __init__(self, owner, balance=0):\n        self.owner = owner                              # instance attribute: belongs to one object\n        self._balance = balance                         # leading underscore: please do not touch\n\nclass Child(Base):\n    def run(self):\n        super().run()                                   # call the parent version\n```\n\n- Special methods connect your class to the language: `__repr__`, `__eq__`, `__len__`, `__iter__`, `__contains__` (`in`), `__enter__` / `__exit__` (`with`).\n- An attribute in the class body is shared by all instances. A list there is almost always a bug.\n- Write a class when data and the rules for it belong together. For plain transformations, functions are enough.",
+   "tasks": [
+    {
+     "id": "d07-p01",
+     "type": "python",
+     "title": "A product with rules",
+     "topic": "dataclass, property, classmethod",
+     "brief": "Model a product as a dataclass.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Create a dataclass `Product` with the fields `sku` (str), `name` (str), `price` (float), `cost` (float or None, default `None`) and `tags` (list, default empty). Add:\n\n- a property `margin_pct`: `(price - cost) / price * 100`, rounded to 1 decimal; `None` when the cost is unknown or the price is 0\n- a classmethod `from_row(row)` that builds a product from a dict of strings such as `{\"sku\": \"A-1\", \"name\": \"Kettle\", \"price\": \"200000\", \"cost\": \"\", \"tags\": \"home;kitchen\"}`. An empty cost becomes `None`, tags are split at `;` (empty text: no tags)",
+     "starter": "from dataclasses import dataclass, field\n\n\n@dataclass\nclass Product:\n    sku: str",
+     "hints": [
+      "`tags: list[str] = field(default_factory=list)`",
+      "Fields with defaults must come after fields without.",
+      "In the classmethod, return `cls(...)`."
+     ],
+     "tests": [
+      {
+       "name": "fields and defaults",
+       "code": "p = Product('A-1', 'Kettle', 200000.0)\nexpect((p.sku, p.name, p.price, p.cost, p.tags), ('A-1', 'Kettle', 200000.0, None, []), 'fields of the product')"
+      },
+      {
+       "name": "dataclass equality",
+       "code": "expect(Product('A', 'x', 1.0) == Product('A', 'x', 1.0), True, 'two equal products')"
+      },
+      {
+       "name": "tags are not shared",
+       "code": "a, b = Product('A', 'x', 1.0), Product('B', 'y', 1.0)\na.tags.append('new')\nexpect(b.tags, [], 'tags of the other product')"
+      },
+      {
+       "name": "margin",
+       "code": "expect(Product('A', 'x', 200.0, 150.0).margin_pct, 25.0, 'margin_pct')\nexpect(Product('A', 'x', 200.0).margin_pct, None, 'margin_pct without a cost')\nexpect(Product('A', 'x', 0.0, 5.0).margin_pct, None, 'margin_pct with price 0')"
+      },
+      {
+       "name": "cost of zero is a real cost",
+       "code": "expect(Product('A', 'x', 10.0, 0.0).margin_pct, 100.0, 'margin_pct with cost 0')"
+      },
+      {
+       "name": "from_row",
+       "code": "p = Product.from_row({'sku': 'A-1', 'name': 'Kettle', 'price': '200000', 'cost': '', 'tags': 'home;kitchen'})\nexpect(p, Product('A-1', 'Kettle', 200000.0, None, ['home', 'kitchen']), 'Product.from_row(row)')\nexpect(Product.from_row({'sku': 'B', 'name': 'n', 'price': '5', 'cost': '2.5', 'tags': ''}), Product('B', 'n', 5.0, 2.5, []), 'row without tags')"
+      }
+     ],
+     "solution": "from dataclasses import dataclass, field\n\n\n@dataclass\nclass Product:\n    sku: str\n    name: str\n    price: float\n    cost: float | None = None\n    tags: list[str] = field(default_factory=list)\n\n    @property\n    def margin_pct(self):\n        if self.cost is None or self.price == 0:\n            return None\n        return round((self.price - self.cost) / self.price * 100, 1)\n\n    @classmethod\n    def from_row(cls, row):\n        return cls(\n            sku=row[\"sku\"],\n            name=row[\"name\"],\n            price=float(row[\"price\"]),\n            cost=float(row[\"cost\"]) if row[\"cost\"] else None,\n            tags=row[\"tags\"].split(\";\") if row[\"tags\"] else [],\n        )",
+     "explain": "`@dataclass` writes `__init__`, `__repr__` and `__eq__` for you. A mutable default needs `default_factory`; Python even refuses `tags: list = []` here, to protect you from yesterday's trap. A classmethod is the usual place for \"build me from a row, from JSON, from a file\"."
+    },
+    {
+     "id": "d07-p02",
+     "type": "python",
+     "title": "A wallet that says no",
+     "topic": "classes, invariants, exceptions",
+     "brief": "Protect a balance with a small class.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Create an exception `InsufficientFunds` and a class `Wallet(owner)`:\n\n- `deposit(amount)` and `withdraw(amount)` change the balance; an amount of 0 or less raises `ValueError`\n- `withdraw` raises `InsufficientFunds` when the balance is too small, and changes nothing\n- `balance`: a **read-only** property; assigning to it must raise `AttributeError`\n- `history`: a list of tuples `(\"deposit\", 500)` / `(\"withdraw\", 200)` of successful operations\n- `transfer_to(other, amount)`: moves money to another wallet; if the withdrawal fails, the other wallet stays untouched",
+     "starter": "class InsufficientFunds(Exception):\n    pass\n\n\nclass Wallet:\n    def __init__(self, owner):\n        pass",
+     "hints": [
+      "Keep the number in `self._balance` and expose it with `@property`.",
+      "Check everything before you change anything.",
+      "`transfer_to` is just a withdrawal followed by a deposit."
+     ],
+     "tests": [
+      {
+       "name": "deposit and withdraw",
+       "code": "w = Wallet('Aziz')\nw.deposit(500); w.withdraw(200)\nexpect((w.owner, w.balance, w.history), ('Aziz', 300, [('deposit', 500), ('withdraw', 200)]), '(owner, balance, history)')"
+      },
+      {
+       "name": "not enough money",
+       "code": "w = Wallet('A'); w.deposit(100)\nexpect_raises(InsufficientFunds, lambda: w.withdraw(101))\nexpect((w.balance, w.history), (100, [('deposit', 100)]), 'state after the failed withdrawal')"
+      },
+      {
+       "name": "the whole balance may go",
+       "code": "w = Wallet('A'); w.deposit(100); w.withdraw(100)\nexpect(w.balance, 0, 'balance')"
+      },
+      {
+       "name": "invalid amounts",
+       "code": "w = Wallet('A')\nfor bad in (0, -5):\n    expect_raises(ValueError, lambda: w.deposit(bad))\n    expect_raises(ValueError, lambda: w.withdraw(bad))"
+      },
+      {
+       "name": "balance is read-only",
+       "code": "w = Wallet('A')\ndef cheat():\n    w.balance = 1000000\nexpect_raises(AttributeError, cheat)"
+      },
+      {
+       "name": "transfer",
+       "code": "a, b = Wallet('A'), Wallet('B')\na.deposit(100)\na.transfer_to(b, 60)\nexpect((a.balance, b.balance), (40, 60), 'balances after the transfer')\nexpect_raises(InsufficientFunds, lambda: a.transfer_to(b, 60))\nexpect((a.balance, b.balance), (40, 60), 'balances after a failed transfer')"
+      }
+     ],
+     "solution": "class InsufficientFunds(Exception):\n    pass\n\n\nclass Wallet:\n    def __init__(self, owner):\n        self.owner = owner\n        self.history = []\n        self._balance = 0\n\n    @property\n    def balance(self):\n        return self._balance\n\n    def deposit(self, amount):\n        self._check(amount)\n        self._balance += amount\n        self.history.append((\"deposit\", amount))\n\n    def withdraw(self, amount):\n        self._check(amount)\n        if amount > self._balance:\n            raise InsufficientFunds(f\"balance {self._balance}, requested {amount}\")\n        self._balance -= amount\n        self.history.append((\"withdraw\", amount))\n\n    def transfer_to(self, other, amount):\n        self.withdraw(amount)\n        other.deposit(amount)\n\n    @staticmethod\n    def _check(amount):\n        if amount <= 0:\n            raise ValueError(\"amount must be positive\")",
+     "explain": "The class guarantees a rule: the balance never becomes negative, whoever uses it. Withdraw first, deposit second: if the first step raises, the second never runs. In a database the same guarantee needs a transaction (day 13), because the server may crash between the two steps."
+    },
+    {
+     "id": "d07-p03",
+     "type": "python",
+     "title": "A date range you can loop over",
+     "topic": "special methods",
+     "brief": "Make a class work with len, in and for.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "Partitions and backfills need date ranges. Write a class `DateRange(start, end)` with ISO text dates, **both included**:\n\n- `len(r)`: number of days\n- `d in r`: works for ISO text and for `datetime.date`\n- `for d in r`: yields ISO texts day by day\n- `r == other`: equal when both ends are equal\n- `r.weeks()`: a list of `DateRange` pieces of up to 7 days\n- `start` after `end` raises `ValueError`",
+     "starter": "from datetime import date, timedelta\n\n\nclass DateRange:\n    def __init__(self, start, end):\n        pass",
+     "hints": [
+      "`__iter__` can simply `yield` one day after the other.",
+      "Convert text to `date` in `__contains__` when `isinstance(day, str)`.",
+      "For the weeks, slice the list of days with a step of 7."
+     ],
+     "tests": [
+      {
+       "name": "length",
+       "code": "expect((len(DateRange('2026-06-01', '2026-06-30')), len(DateRange('2026-06-01', '2026-06-01'))), (30, 1), 'lengths')"
+      },
+      {
+       "name": "iteration over a month end",
+       "code": "expect(list(DateRange('2026-02-27', '2026-03-02')), ['2026-02-27', '2026-02-28', '2026-03-01', '2026-03-02'], 'list(range)')"
+      },
+      {
+       "name": "membership",
+       "code": "from datetime import date\nr = DateRange('2026-06-01', '2026-06-10')\nexpect(['2026-06-01' in r, '2026-06-10' in r, '2026-06-11' in r, date(2026, 6, 5) in r], [True, True, False, True], 'membership tests')"
+      },
+      {
+       "name": "equality",
+       "code": "expect(DateRange('2026-06-01', '2026-06-02') == DateRange('2026-06-01', '2026-06-02'), True, 'equal ranges')\nexpect(DateRange('2026-06-01', '2026-06-02') == DateRange('2026-06-01', '2026-06-03'), False, 'different ranges')"
+      },
+      {
+       "name": "weeks",
+       "code": "expect([(list(w)[0], len(w)) for w in DateRange('2026-06-01', '2026-06-17').weeks()], [('2026-06-01', 7), ('2026-06-08', 7), ('2026-06-15', 3)], 'start and length of the weeks')"
+      },
+      {
+       "name": "wrong order",
+       "code": "expect_raises(ValueError, lambda: DateRange('2026-06-02', '2026-06-01'))"
+      },
+      {
+       "name": "can be looped twice",
+       "code": "r = DateRange('2026-06-01', '2026-06-02')\nexpect(len(list(r)) + len(list(r)), 4, 'days in two loops')"
+      }
+     ],
+     "solution": "from datetime import date, timedelta\n\n\nclass DateRange:\n    def __init__(self, start, end):\n        self.start = date.fromisoformat(start)\n        self.end = date.fromisoformat(end)\n        if self.start > self.end:\n            raise ValueError(\"start is after end\")\n\n    def __len__(self):\n        return (self.end - self.start).days + 1\n\n    def __iter__(self):\n        for offset in range(len(self)):\n            yield (self.start + timedelta(days=offset)).isoformat()\n\n    def __contains__(self, day):\n        if isinstance(day, str):\n            day = date.fromisoformat(day)\n        return self.start <= day <= self.end\n\n    def __eq__(self, other):\n        return isinstance(other, DateRange) and (self.start, self.end) == (other.start, other.end)\n\n    def __repr__(self):\n        return f\"DateRange('{self.start}', '{self.end}')\"\n\n    def weeks(self):\n        days = list(self)\n        return [DateRange(chunk[0], chunk[-1]) for chunk in (days[i:i + 7] for i in range(0, len(days), 7))]",
+     "explain": "`len`, `in` and `for` are only a friendly face for `__len__`, `__contains__` and `__iter__`. Because `__iter__` is a generator function, every loop starts from the beginning. A good `__repr__` costs one line and saves you time in every debugging session."
+    },
+    {
+     "id": "d07-p04",
+     "type": "python",
+     "kind": "fix",
+     "title": "Two jobs, one error list",
+     "topic": "class attributes versus instance attributes",
+     "brief": "Fix a class whose objects share their data.",
+     "minutes": 5,
+     "level": 2,
+     "ticket": "Each `LoadJob` should collect its own errors. Instead, errors of one job appear in all others.\n\nFix the class. Do not change the names of the methods and attributes.",
+     "starter": "class LoadJob:\n    errors = []\n\n    def __init__(self, name):\n        self.name = name\n\n    def add_error(self, message):\n        self.errors.append(message)\n\n    def ok(self):\n        return len(self.errors) == 0",
+     "hints": [
+      "How many lists are created when you create ten jobs?",
+      "Create the list in `__init__`."
+     ],
+     "tests": [
+      {
+       "name": "jobs are independent",
+       "code": "a, b = LoadJob('orders'), LoadJob('payments')\na.add_error('bad date')\nexpect((a.errors, b.errors), (['bad date'], []), 'errors of the two jobs')"
+      },
+      {
+       "name": "ok()",
+       "code": "a, b = LoadJob('x'), LoadJob('y')\na.add_error('e')\nexpect((a.ok(), b.ok()), (False, True), 'ok() of the two jobs')"
+      },
+      {
+       "name": "a new job starts clean",
+       "code": "expect(LoadJob('z').errors, [], 'errors of a new job')"
+      }
+     ],
+     "solution": "class LoadJob:\n    def __init__(self, name):\n        self.name = name\n        self.errors = []\n\n    def add_error(self, message):\n        self.errors.append(message)\n\n    def ok(self):\n        return len(self.errors) == 0",
+     "explain": "A name assigned in the class body belongs to the **class**, and all instances see the same list. Assigning `self.errors = []` in `__init__` creates one list per object. Class attributes are fine for constants such as a default batch size."
+    },
+    {
+     "id": "d07-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Class or instance?",
+     "topic": "attribute lookup",
+     "minutes": 3,
+     "ticket": "```python\nclass Job:\n    retries = 3\n\na, b = Job(), Job()\na.retries = 5\nJob.retries = 1\nprint(a.retries, b.retries)\n```",
+     "questions": [
+      {
+       "prompt": "What is printed?",
+       "type": "value",
+       "accept": [
+        "5 1"
+       ],
+       "explain": "`a.retries = 5` creates an attribute on the object `a` and hides the class attribute. `b` has none of its own, so it looks in the class and finds the new value 1."
+      },
+      {
+       "prompt": "What does `print(Job())` show for this class?",
+       "type": "choice",
+       "options": [
+        "Something like <__main__.Job object at 0x...>",
+        "Job(retries=1)",
+        "Nothing"
+       ],
+       "answer": 0,
+       "explain": "Without `__repr__` you get the default text with the memory address. A dataclass would have generated a useful one."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d07-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "How do you filter all rows of one month, and why not with BETWEEN or MONTH()?",
+       "a": "With a half-open range: `order_date >= '20260601' AND order_date < '20260701'`. It includes the last day completely, whatever time is stored, and it can use an index on the column.\n\n`BETWEEN '20260601' AND '20260630'` misses everything after midnight on the 30th when the column has a time. `MONTH(order_date) = 6` calculates a function for every row, so an index seek is impossible.",
+       "topic": "dates"
+      },
+      {
+       "q": "Data arrives as text in several date formats. How do you load it safely?",
+       "a": "Load it as text into a staging table first, so that nothing is lost. Then detect the format by pattern and convert with `TRY_CONVERT` and an explicit style, which returns NULL instead of failing.\n\nI count what could not be converted, store those rows with a reason in a reject table, and let the load fail only if the share of rejects is above an agreed limit.",
+       "topic": "data quality"
+      },
+      {
+       "q": "What is the difference between a class attribute and an instance attribute?",
+       "a": "A class attribute is defined in the class body and shared by all objects. An instance attribute is set through `self`, usually in `__init__`, and belongs to one object. Reading looks at the instance first and then at the class.\n\nThe classic bug is a mutable class attribute such as `errors = []`: every object appends to the same list.",
+       "topic": "python"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "exam",
+   "title": "Week 1 checkpoint",
+   "exam": {
+    "minutes": 75,
+    "pass": 60
+   },
+   "intro": "Five tasks in 75 minutes, like a take-home test with a timer. Work alone, start with the task you like most, and leave a task after 20 minutes without progress. 60% is a pass at this point.",
+   "tasks": [
+    {
+     "id": "d07-e01",
+     "type": "sql",
+     "title": "Reliable sellers",
+     "topic": "exam",
+     "brief": "Joins, conditional aggregation and HAVING.",
+     "minutes": 14,
+     "level": 2,
+     "ticket": "For every seller, look at the **order items** of orders placed in **2026**. Return sellers with **at least 40** order items:\n\n- `seller_name`\n- `items_sold`: number of order items\n- `returned_items`: number of order items that belong to orders with status `returned`\n- `return_pct`: returned items in percent of all items, rounded to 1 decimal\n- highest `return_pct` first, then `seller_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "order_items to orders, products and sellers.",
+      "`HAVING COUNT(*) >= 40`"
+     ],
+     "solution": "SELECT s.seller_name,\n       COUNT(*) AS items_sold,\n       SUM(CASE WHEN o.status = 'returned' THEN 1 ELSE 0 END) AS returned_items,\n       CAST(ROUND(100.0 * SUM(CASE WHEN o.status = 'returned' THEN 1 ELSE 0 END) / COUNT(*), 1) AS DECIMAL(5,1)) AS return_pct\nFROM market.order_items AS oi\nJOIN market.orders AS o ON o.order_id = oi.order_id\nJOIN market.products AS p ON p.product_id = oi.product_id\nJOIN market.sellers AS s ON s.seller_id = p.seller_id\nWHERE o.order_date >= '20260101'\nGROUP BY s.seller_id, s.seller_name\nHAVING COUNT(*) >= 40\nORDER BY return_pct DESC, s.seller_name;",
+     "explain": "One row per order item after three joins, each of them many-to-one, so nothing is multiplied. The rest is conditional aggregation from day 2.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-e02",
+     "type": "sql",
+     "title": "Category of the month",
+     "topic": "exam",
+     "brief": "Aggregate, rank, filter.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "For every month of **2025**, find the category with the **highest revenue** from **delivered** orders (month of `order_date`; line total = `quantity * unit_price * (100 - discount_pct) / 100`).\n\n- `month_no`, `category_name`, `revenue`\n- exactly one row per month (ties: alphabetically first category)\n- sorted by `month_no`",
+     "starter": "-- Your query",
+     "hints": [
+      "One CTE with revenue per month and category.",
+      "`ROW_NUMBER` partitioned by month in a second CTE."
+     ],
+     "solution": "WITH monthly AS (\n    SELECT MONTH(o.order_date) AS month_no,\n           c.category_name,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    JOIN market.products AS p ON p.product_id = oi.product_id\n    JOIN market.categories AS c ON c.category_id = p.category_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20250101'\n      AND o.order_date <  '20260101'\n    GROUP BY MONTH(o.order_date), c.category_name\n),\nranked AS (\n    SELECT month_no, category_name, revenue,\n           ROW_NUMBER() OVER (PARTITION BY month_no ORDER BY revenue DESC, category_name) AS rn\n    FROM monthly\n)\nSELECT month_no, category_name, revenue\nFROM ranked\nWHERE rn = 1\nORDER BY month_no;",
+     "explain": "Aggregate first, rank second, filter third. If you remember this order, most \"best X per Y\" questions become routine.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-e03",
+     "type": "sql",
+     "title": "The last word was no",
+     "topic": "exam",
+     "brief": "Latest row per group plus a comparison with history.",
+     "minutes": 14,
+     "level": 3,
+     "ticket": "Find customers whose **most recent order** (by `order_date`, then `order_id`) was **cancelled**, although they have **at least 5 delivered orders** in total.\n\n- `customer_id`, `first_name`, `last_order_date`, `delivered_orders`\n- sorted by `delivered_orders` from high to low, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Number the orders of each customer from new to old.",
+      "Count delivered orders with a window SUM or in a separate CTE."
+     ],
+     "solution": "WITH x AS (\n    SELECT customer_id, order_date, status,\n           ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date DESC, order_id DESC) AS rn,\n           SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) OVER (PARTITION BY customer_id) AS delivered_orders\n    FROM market.orders\n)\nSELECT x.customer_id, c.first_name, x.order_date AS last_order_date, x.delivered_orders\nFROM x\nJOIN core.customers AS c ON c.customer_id = x.customer_id\nWHERE x.rn = 1\n  AND x.status = 'cancelled'\n  AND x.delivered_orders >= 5\nORDER BY x.delivered_orders DESC, x.customer_id;",
+     "explain": "Two window functions over the same partition: one finds the last order, the other counts the whole history. Filtering on `status = 'cancelled'` before the numbering would answer a different question: the last cancelled order.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d07-e04",
+     "type": "python",
+     "title": "Reconcile two exports",
+     "topic": "exam",
+     "brief": "Compare two systems and list the differences.",
+     "minutes": 16,
+     "level": 2,
+     "ticket": "The bank and the shop each export payments as text, one `id,amount` per line, for example `101,25000.00`. Lines may be blank; there are no headers and no duplicate ids.\n\nWrite `reconcile(bank_text, shop_text)` that returns a dict with four sorted lists:\n\n- `only_bank`: ids that appear only in the bank export\n- `only_shop`: ids that appear only in the shop export\n- `different`: tuples `(id, bank_amount, shop_amount)` when the amounts differ by **more than 0.01**\n- `matched`: ids that appear in both with the same amount (a difference of up to 0.01 is fine)\n\nIds are `int`, amounts `float`.",
+     "starter": "def reconcile(bank_text, shop_text):\n    pass",
+     "hints": [
+      "Turn each export into a dict `{id: amount}`.",
+      "`bank.keys() - shop.keys()` is a set."
+     ],
+     "tests": [
+      {
+       "name": "all four groups",
+       "code": "bank = '101,100.00\\n102,200.00\\n103,300.00\\n'\nshop = '103,300.00\\n102,250.00\\n\\n104,400\\n'\nexpect(reconcile(bank, shop), {'only_bank': [101], 'only_shop': [104], 'different': [(102, 200.0, 250.0)], 'matched': [103]}, 'reconcile(bank, shop)')"
+      },
+      {
+       "name": "ids sort as numbers",
+       "code": "expect(reconcile('10,1\\n9,1', ''), {'only_bank': [9, 10], 'only_shop': [], 'different': [], 'matched': []}, 'reconcile(bank, empty)')"
+      },
+      {
+       "name": "tiny differences are fine",
+       "code": "r = reconcile('1,10.001\\n2,10.00\\n3,10.00', '1,10.00\\n2,10.005\\n3,10.02')\nexpect((r['matched'], [d[0] for d in r['different']]), ([1, 2], [3]), '(matched, different ids)')"
+      },
+      {
+       "name": "spaces around values",
+       "code": "expect(reconcile(' 5 , 7.5 ', '5,7.5')['matched'], [5], 'matched')"
+      },
+      {
+       "name": "two empty exports",
+       "code": "expect(reconcile('', '\\n'), {'only_bank': [], 'only_shop': [], 'different': [], 'matched': []}, 'reconcile of nothing')"
+      }
+     ],
+     "solution": "def parse(text):\n    amounts = {}\n    for line in text.splitlines():\n        if line.strip():\n            key, amount = line.split(\",\")\n            amounts[int(key)] = float(amount)\n    return amounts\n\n\ndef reconcile(bank_text, shop_text):\n    bank, shop = parse(bank_text), parse(shop_text)\n    different, matched = [], []\n    for key in sorted(bank.keys() & shop.keys()):\n        if abs(bank[key] - shop[key]) > 0.01:\n            different.append((key, bank[key], shop[key]))\n        else:\n            matched.append(key)\n    return {\n        \"only_bank\": sorted(bank.keys() - shop.keys()),\n        \"only_shop\": sorted(shop.keys() - bank.keys()),\n        \"different\": different,\n        \"matched\": matched,\n    }",
+     "explain": "Parse both sides with one helper, then let set operations on the keys do the work. `dict.keys()` supports `&` and `-` directly. Amounts are compared with a tolerance, because floats are rarely exactly equal."
+    },
+    {
+     "id": "d07-e05",
+     "type": "python",
+     "title": "Longest streak",
+     "topic": "exam",
+     "brief": "Find the longest run of consecutive days.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "Write `longest_streak(days)`. `days` is a list of ISO dates on which a user was active: unsorted, possibly with duplicates.\n\nReturn a tuple `(length, start, end)` of the longest run of consecutive calendar days, with ISO texts. If two runs are equally long, return the **later** one. For an empty list return `(0, None, None)`.",
+     "starter": "def longest_streak(days):\n    pass",
+     "hints": [
+      "Remove duplicates with a set and sort.",
+      "A new run starts whenever the gap to the previous day is not exactly one day."
+     ],
+     "tests": [
+      {
+       "name": "simple run",
+       "code": "expect(longest_streak(['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-10']), (3, '2026-06-01', '2026-06-03'), 'longest_streak(days)')"
+      },
+      {
+       "name": "unsorted with duplicates",
+       "code": "expect(longest_streak(['2026-06-03', '2026-06-01', '2026-06-02', '2026-06-02']), (3, '2026-06-01', '2026-06-03'), 'longest_streak(days)')"
+      },
+      {
+       "name": "across a month end",
+       "code": "expect(longest_streak(['2026-02-28', '2026-03-01', '2026-02-27']), (3, '2026-02-27', '2026-03-01'), 'longest_streak(days)')"
+      },
+      {
+       "name": "tie: the later run wins",
+       "code": "expect(longest_streak(['2026-06-01', '2026-06-02', '2026-06-08', '2026-06-09']), (2, '2026-06-08', '2026-06-09'), 'longest_streak(days)')"
+      },
+      {
+       "name": "single day and empty",
+       "code": "expect(longest_streak(['2026-06-05']), (1, '2026-06-05', '2026-06-05'), 'one day')\nexpect(longest_streak([]), (0, None, None), 'longest_streak([])')"
+      }
+     ],
+     "solution": "from datetime import date, timedelta\n\n\ndef longest_streak(days):\n    best = (0, None, None)\n    start = previous = None\n    for day in sorted({date.fromisoformat(d) for d in days}):\n        if previous is None or day - previous != timedelta(days=1):\n            start = day\n        length = (day - start).days + 1\n        if length >= best[0]:\n            best = (length, start.isoformat(), day.isoformat())\n        previous = day\n    return best",
+     "explain": "A set removes duplicates, sorting makes neighbours comparable, and one loop remembers where the current run began. `>=` instead of `>` gives the later run in a tie. In SQL this is the \"gaps and islands\" problem, which waits for you on day 9."
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,597 @@
+{
+ "id": "d12",
+ "title": "Indexes and code quality",
+ "intro": "From \"it works\" to \"it works well\". You learn why one query reads 50 pages and another 1,000 for the same answer, and how professionals prove that their Python code is right.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: indexes and fast conditions",
+   "cheat": "```\nCREATE NONCLUSTERED INDEX ix_orders_customer_date\n    ON lab.orders (customer_id, order_date)          -- key: equality column first, then the range\n    INCLUDE (status);                                 -- extra columns so that the query needs nothing else\n\nCREATE UNIQUE INDEX ux_price_open ON lab.prices (product_id) WHERE valid_to IS NULL;   -- filtered and unique\nDROP INDEX ix_orders_customer_date ON lab.orders;\nSET STATISTICS IO ON;                                 -- shows logical reads (pages) per table\n```\n\n| operator in the plan | meaning |\n|---|---|\n| Clustered Index Scan / Table Scan | reads every row of the table |\n| Index Scan | reads every row of an index |\n| Index Seek | jumps to the first match and reads only the needed part |\n| Key Lookup | fetches missing columns from the table, once per row |\n| Sort, Hash Match | needs memory; fine for small inputs, watch it for large ones |\n\n- The **clustered** index is the table itself, sorted by its key. There is one per table. Nonclustered indexes are separate, smaller copies.\n- **SARGable** condition: the plain column on one side. `YEAR(d) = 2026`, `LEFT(name, 1) = 'K'`, `ISNULL(x, 0) = 5`, `price * 2 > 100` hide the column inside a calculation, and the index cannot be used for a seek.\n- An index speeds up reads and slows down every INSERT, UPDATE and DELETE. Build indexes for real queries, not for every column.",
+   "tasks": [
+    {
+     "id": "d12-s01",
+     "type": "sql",
+     "title": "An index for one query",
+     "topic": "nonclustered index, key order, INCLUDE",
+     "brief": "Design a covering index for a given query.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "The app runs this query thousands of times a day:\n\n```\nSELECT order_id, order_date, status\nFROM lab.orders_copy\nWHERE customer_id = @customer\n  AND order_date >= @from;\n```\n\n`lab.orders_copy` has a clustered primary key on `order_id` and no other index. Create **one** nonclustered index (any name) that answers the query completely from the index:\n\n- the equality column first in the key, then the range column\n- columns that are only shown go into `INCLUDE`\n- nothing that is not needed. `order_id` is in every nonclustered index anyway, because it is the clustered key",
+     "starter": "-- one CREATE INDEX statement",
+     "hints": [
+      "Equality before range: which of the two columns is compared with `=`?",
+      "`CREATE NONCLUSTERED INDEX name ON lab.orders_copy (a, b) INCLUDE (c);`"
+     ],
+     "solution": "CREATE NONCLUSTERED INDEX ix_orders_copy_customer_date\n    ON lab.orders_copy (customer_id, order_date)\n    INCLUDE (status);",
+     "explain": "The key works like a phone book sorted by last name, then first name. All orders of one customer lie together, sorted by date, so the server jumps to the start and reads on. With `order_date` first, it would have to read all orders since `@from`, of every customer. `status` is only shown, so it belongs into INCLUDE: it is stored at the leaf level and avoids a key lookup per row.",
+     "pg": "`CREATE INDEX ... ON orders_copy (customer_id, order_date) INCLUDE (status);` In PostgreSQL the table itself is not sorted by the primary key, so `order_id` would have to be included as well.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT c.name AS column_name,\n       CASE WHEN ic.is_included_column = 1 THEN 'include' ELSE 'key ' + CAST(ic.key_ordinal AS VARCHAR(3)) END AS role\nFROM sys.indexes AS i\nJOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id\nJOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id\nWHERE i.object_id = OBJECT_ID('lab.orders_copy')\n  AND i.type_desc = 'NONCLUSTERED'\n  AND c.name <> 'order_id'\nORDER BY role, column_name;",
+      "setup": "DROP TABLE IF EXISTS lab.orders_copy;\nSELECT order_id, customer_id, order_date, status, delivery_region_id, delivery_fee INTO lab.orders_copy FROM market.orders;\nALTER TABLE lab.orders_copy ADD CONSTRAINT pk_orders_copy PRIMARY KEY CLUSTERED (order_id);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d12-s02",
+     "type": "sql",
+     "title": "Only one open price",
+     "topic": "filtered unique index",
+     "brief": "Let the database guarantee a business rule.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "`lab.price_history (price_id, product_id, price, valid_from, valid_to)` keeps old and current prices. The current price has `valid_to IS NULL`. Because of a bug in the app, some products got two current prices last week.\n\nCreate **one** index that makes this impossible: at most **one row with `valid_to IS NULL` per product**, while any number of closed rows is allowed.\n\nThe check tries to insert a second open price and a second closed one.",
+     "starter": "-- one CREATE UNIQUE INDEX statement",
+     "hints": [
+      "A unique index on `product_id` alone would forbid the history.",
+      "Add a filter: `WHERE valid_to IS NULL`."
+     ],
+     "solution": "CREATE UNIQUE NONCLUSTERED INDEX ux_price_history_open\n    ON lab.price_history (product_id)\n    WHERE valid_to IS NULL;",
+     "explain": "A filtered index contains only the rows that match its WHERE, so uniqueness is required among the open prices only. Rules that live in the database hold for every application, script and forgotten job. The same trick enforces \"one default address per customer\". A unique constraint on `(product_id, valid_to)` would work too, because SQL Server treats NULLs as equal there, but it says less clearly what is meant.",
+     "pg": "`CREATE UNIQUE INDEX ... ON price_history (product_id) WHERE valid_to IS NULL;` is called a partial index there.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY INSERT INTO lab.price_history (price_id, product_id, price, valid_from, valid_to) VALUES (901, 1, 5, '20260601', NULL); INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, 1); END CATCH;\nBEGIN TRY INSERT INTO lab.price_history (price_id, product_id, price, valid_from, valid_to) VALUES (902, 1, 6, '20250601', '20250701'); INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, 1); END CATCH;\nBEGIN TRY INSERT INTO lab.price_history (price_id, product_id, price, valid_from, valid_to) VALUES (903, 3, 7, '20260601', NULL); INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, 1); END CATCH;\nSELECT CASE step WHEN 1 THEN 'second open price' WHEN 2 THEN 'second closed price' ELSE 'first open price of another product' END AS attempt,\n       CASE WHEN error_no IS NULL THEN 'accepted' ELSE 'refused' END AS outcome\nFROM #log ORDER BY step;",
+      "setup": "DROP TABLE IF EXISTS lab.price_history;\nCREATE TABLE lab.price_history (\n    price_id INT NOT NULL CONSTRAINT pk_price_history PRIMARY KEY,\n    product_id INT NOT NULL,\n    price DECIMAL(12,2) NOT NULL,\n    valid_from DATE NOT NULL,\n    valid_to DATE NULL\n);\nINSERT INTO lab.price_history (price_id, product_id, price, valid_from, valid_to)\nVALUES (1, 1, 100, '20250101', '20250601'), (2, 1, 110, '20250601', NULL), (3, 2, 50, '20250101', NULL), (4, 3, 70, '20250101', '20260101');",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d12-s03",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Set the date column free",
+     "topic": "SARGable date conditions",
+     "brief": "Rewrite a slow filter without changing the result.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "The query is correct but reads the whole table, because the column is wrapped in functions. Rewrite the WHERE clause so that an index on `order_date` could be used. The result must stay the same, and no function may be applied to `order_date` in the WHERE clause.",
+     "starter": "SELECT order_id, order_date, status\nFROM market.orders\nWHERE YEAR(order_date) = 2026\n  AND MONTH(order_date) = 3\n  AND delivery_region_id = 6\nORDER BY order_id;",
+     "hints": [
+      "March 2026 is a range. What are its first moment and the first moment after it?",
+      "`order_date >= '20260301' AND order_date < '20260401'`"
+     ],
+     "solution": "SELECT order_id, order_date, status\nFROM market.orders\nWHERE order_date >= '20260301'\n  AND order_date <  '20260401'\n  AND delivery_region_id = 6\nORDER BY order_id;",
+     "explain": "`YEAR(order_date)` must be calculated for all 8,000 rows before anything can be compared. The range names a start and an end in the sorted index, and the server reads only what lies between. In a table with 100 million rows, that is the difference between minutes and milliseconds.",
+     "pg": "The same rule applies; PostgreSQL could also use an index on the expression, for example on `date_trunc('month', order_date)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\b(YEAR|MONTH|DATEPART|FORMAT|CONVERT|CAST|DATENAME|DATETRUNC|EOMONTH|DATEDIFF)\\s*\\(",
+        "need": false,
+        "msg": "The result is right, but there is still a function around the column. Compare the plain column with two dates."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d12-s04",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Three hidden functions",
+     "topic": "SARGable text and NULL conditions",
+     "brief": "Free three columns at once.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "Another slow query of the call centre. Rewrite it so that every condition compares the **plain column**. The result must stay the same.\n\n- `LEFT(last_name, 3) = 'Kar'` has an equivalent with `LIKE`\n- `ISNULL(email, '') = ''` can be written with two conditions\n- `DATEADD(YEAR, 1, signup_date) >= '20260101'` can be turned around",
+     "starter": "SELECT customer_id, last_name, signup_date\nFROM core.customers\nWHERE LEFT(last_name, 3) = N'Kar'\n  AND ISNULL(email, '') = ''\n  AND DATEADD(YEAR, 1, signup_date) >= '20260101'\nORDER BY customer_id;",
+     "hints": [
+      "`last_name LIKE N'Kar%'`",
+      "`(email IS NULL OR email = '')` needs its brackets.",
+      "Subtract one year on the other side of the comparison."
+     ],
+     "solution": "SELECT customer_id, last_name, signup_date\nFROM core.customers\nWHERE last_name LIKE N'Kar%'\n  AND (email IS NULL OR email = '')\n  AND signup_date >= '20250101'\nORDER BY customer_id;",
+     "explain": "`LIKE 'Kar%'` starts with fixed letters, so the index knows where to begin; `LIKE '%kar'` would not. For the date, move the calculation to the constant side: `signup + 1 year >= 2026` means `signup >= 2025`. Do such algebra on the constant and never on the column.",
+     "pg": "Identical. For `LIKE 'Kar%'`, PostgreSQL may need an index with `text_pattern_ops`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\b(LEFT|SUBSTRING|ISNULL|COALESCE|DATEADD|YEAR|DATEDIFF|LEN|NULLIF|CONVERT|CAST)\\s*\\(",
+        "need": false,
+        "msg": "The result is right, but at least one column is still inside a function."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d12-l01",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: read your first execution plans",
+     "topic": "scan, seek, key lookup, covering index",
+     "minutes": 14,
+     "ticket": "This lab happens in **SSMS**. You make the server show how it finds the rows.\n\n**1. Prepare** (run once, in the database `DEForge`):\n\n```\nDROP TABLE IF EXISTS lab.events;\nSELECT * INTO lab.events FROM perf.events;                       -- 200,000 rows\nALTER TABLE lab.events ADD CONSTRAINT pk_lab_events PRIMARY KEY CLUSTERED (event_id);\n```\n\n**2. Switch on** the actual execution plan (Ctrl+M) and the reads:\n\n```\nSET STATISTICS IO ON;\n```\n\n**3. Query A.** Run it, look at the tab *Execution plan* (read it from right to left) and at *Messages* (logical reads):\n\n```\nSELECT event_id, event_time, amount FROM lab.events WHERE customer_id = 1131;\n```\n\n**4. Index 1.** Create it and run query A again:\n\n```\nCREATE INDEX ix_events_customer ON lab.events (customer_id);\n```\n\n**5. Index 2.** Create it and run query A once more:\n\n```\nCREATE INDEX ix_events_customer_cover ON lab.events (customer_id) INCLUDE (event_time, amount);\n```\n\nKeep the table for the next lab.",
+     "questions": [
+      {
+       "prompt": "Without an index: which operator reads the table for query A?",
+       "type": "choice",
+       "options": [
+        "Clustered Index Scan",
+        "Index Seek",
+        "Key Lookup"
+       ],
+       "answer": 0,
+       "explain": "There is no order by customer, so the server must look at all 200,000 rows. It may suggest a missing index in green above the plan."
+      },
+      {
+       "prompt": "How many rows does query A return?",
+       "type": "value",
+       "accept": [
+        "133"
+       ],
+       "explain": "133 of 200,000 rows, far below 1%. Reading everything for that is a waste."
+      },
+      {
+       "prompt": "With index 1: what does the plan contain now?",
+       "type": "choice",
+       "options": [
+        "Index Seek plus Key Lookup, joined by Nested Loops",
+        "Only an Index Seek",
+        "Still a Clustered Index Scan"
+       ],
+       "answer": 0,
+       "explain": "The index finds the 133 rows quickly, but `event_time` and `amount` are not in it. For each row the server jumps into the clustered index: a key lookup."
+      },
+      {
+       "prompt": "With index 2: what changed?",
+       "type": "choice",
+       "options": [
+        "The Key Lookup is gone, only an Index Seek is left",
+        "The Seek became a Scan",
+        "Nothing"
+       ],
+       "answer": 0,
+       "explain": "The index now covers the query. Compare the logical reads: from more than a thousand to a few hundred to a handful."
+      },
+      {
+       "prompt": "Why not simply create a covering index for every query?",
+       "type": "choice",
+       "options": [
+        "Every index must be updated on each INSERT, UPDATE and DELETE and takes space",
+        "SQL Server allows only one index per table",
+        "Indexes make SELECT statements slower"
+       ],
+       "answer": 0,
+       "explain": "Indexes are copies. Loading tables with many indexes is slow, so warehouses often drop or disable indexes before a big load."
+      }
+     ]
+    },
+    {
+     "id": "d12-l02",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: why the same question costs 50 times more",
+     "topic": "SARGability, selectivity",
+     "minutes": 10,
+     "ticket": "Continue in SSMS with the table `lab.events` from the first lab. The actual plan and `SET STATISTICS IO ON` stay on.\n\n**1. Prepare:**\n\n```\nCREATE INDEX ix_events_time ON lab.events (event_time) INCLUDE (amount);\n```\n\n**2. Two ways to ask for March 2025.** Compare the operator and the logical reads:\n\n```\n-- query B\nSELECT COUNT(*) AS n, SUM(amount) AS total FROM lab.events\nWHERE YEAR(event_time) = 2025 AND MONTH(event_time) = 3;\n\n-- query C\nSELECT COUNT(*) AS n, SUM(amount) AS total FROM lab.events\nWHERE event_time >= '20250301' AND event_time < '20250401';\n```\n\n**3. Half of the table.** Create the index and run the query. Is the new index used?\n\n```\nCREATE INDEX ix_events_type ON lab.events (event_type);\n\n-- query D\nSELECT event_id, session_id FROM lab.events WHERE event_type = 'view';\n```\n\nClean up at the end if you like: `DROP TABLE lab.events;`",
+     "questions": [
+      {
+       "prompt": "Which number `n` do both B and C return?",
+       "type": "value",
+       "accept": [
+        "16988"
+       ],
+       "explain": "The same answer from both. Only the work differs."
+      },
+      {
+       "prompt": "Which operators do you see?",
+       "type": "choice",
+       "options": [
+        "B: Index Scan, C: Index Seek",
+        "B: Index Seek, C: Index Scan",
+        "Both: Index Seek"
+       ],
+       "answer": 0,
+       "explain": "B calculates `YEAR` and `MONTH` for every row of the index. C jumps to 1 March and stops at 1 April, so it reads about a twelfth of the pages."
+      },
+      {
+       "prompt": "Query D has an index on `event_type`. What does the server do?",
+       "type": "choice",
+       "options": [
+        "It scans the clustered index and ignores the new index",
+        "It seeks the new index and does 100,000 key lookups",
+        "It fails"
+       ],
+       "answer": 0,
+       "explain": "Half of the rows match, and `session_id` is not in the index. A hundred thousand lookups would cost far more than one scan. An index helps when it narrows the result to a small part: that is called selectivity."
+      },
+      {
+       "prompt": "The optimizer decided on the basis of an estimate. Where does it come from?",
+       "type": "choice",
+       "options": [
+        "Statistics: a histogram of the column values",
+        "It runs the query once to test",
+        "The size of the server's memory"
+       ],
+       "answer": 0,
+       "explain": "SQL Server keeps statistics per index and column. When they are out of date after a big load, plans can become bad; `UPDATE STATISTICS lab.events;` refreshes them."
+      }
+     ]
+    },
+    {
+     "id": "d12-s05",
+     "type": "sql",
+     "title": "The next page, fast",
+     "topic": "keyset pagination",
+     "brief": "Continue a sorted list after the last row seen.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "The app shows orders newest first, 20 per page, sorted by `order_date DESC, order_id DESC`. The last row of the current page is the order **7650**, placed at **2026-06-01 21:02:43**. The app remembers these two values and passes them in the variables below.\n\nReturn the **next 20** orders after this row: `order_id`, `order_date`, `status`. Do not use `OFFSET`.",
+     "starter": "DECLARE @last_date DATETIME2(0) = '2026-06-01T21:02:43',\n        @last_id INT = 7650;\n\n-- the next 20 orders",
+     "hints": [
+      "Descending order: the next rows are **smaller** than the last one.",
+      "Equal times need the second part: `OR (order_date = @last_date AND order_id < @last_id)`."
+     ],
+     "solution": "DECLARE @last_date DATETIME2(0) = '2026-06-01T21:02:43',\n        @last_id INT = 7650;\n\nSELECT TOP (20) order_id, order_date, status\nFROM market.orders\nWHERE order_date < @last_date\n   OR (order_date = @last_date AND order_id < @last_id)\nORDER BY order_date DESC, order_id DESC;",
+     "explain": "`OFFSET 100000` reads and throws away 100,000 rows before it shows the first one. The keyset version starts right behind the last row and costs the same on page 1 and page 5,000. New orders on page 1 do not shift the following pages either. The price: you cannot jump to page 37 directly.",
+     "pg": "PostgreSQL can compare rows directly: `WHERE (order_date, order_id) < (:last_date, :last_id)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\bOFFSET\\b",
+        "need": false,
+        "msg": "Solve it without OFFSET."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d12-s06",
+     "type": "sql",
+     "title": "Phones but no accessories",
+     "topic": "bought A but never B",
+     "brief": "Customers who bought in one category and never in another.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Interview practice, so that your query muscles stay warm. Cross-selling wants customers who bought **Smartphones** (category 7) in a **delivered** order in 2026 but **never** bought anything from **Audio** (category 10), in any order of any status and any year.\n\n- `customer_id`, `phones_bought` (sum of `quantity` of the smartphones in delivered 2026 orders)\n- sorted by `phones_bought` from high to low, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "The main query finds smartphone buyers.",
+      "A correlated `NOT EXISTS` over all orders of the customer excludes audio buyers."
+     ],
+     "solution": "SELECT o.customer_id, SUM(oi.quantity) AS phones_bought\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nJOIN market.products AS p ON p.product_id = oi.product_id\nWHERE p.category_id = 7\n  AND o.status = 'delivered'\n  AND o.order_date >= '20260101'\n  AND NOT EXISTS (SELECT 1\n                  FROM market.orders AS o2\n                  JOIN market.order_items AS oi2 ON oi2.order_id = o2.order_id\n                  JOIN market.products AS p2 ON p2.product_id = oi2.product_id\n                  WHERE o2.customer_id = o.customer_id\n                    AND p2.category_id = 10)\nGROUP BY o.customer_id\nORDER BY phones_bought DESC, o.customer_id;",
+     "explain": "\"Bought A but never B\" is a question about the customer, not about a row, so it needs its own look at the whole history: `NOT EXISTS`. A filter such as `category_id <> 10` would only remove rows and keep the customer.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: decorators, tests, configuration",
+   "cheat": "```\nimport functools, logging\n\ndef timed(func):                                # a decorator: takes a function, returns a new one\n    @functools.wraps(func)                      # keeps the name and the docstring\n    def wrapper(*args, **kwargs):\n        ...\n        return func(*args, **kwargs)            # do not forget to return the result\n    return wrapper\n\n@timed\ndef load(): ...                                  # the same as load = timed(load)\n\nlog = logging.getLogger(__name__)\nlog.info(\"loaded %s rows\", n)                    # levels: DEBUG INFO WARNING ERROR CRITICAL\nlog.exception(\"load failed\")                      # inside except: message plus traceback\n\ndef total(prices: list[float], tax: float | None = None) -> float: ...\n\n# tests with pytest: a file test_prices.py, functions that start with test_\ndef test_total_of_nothing():\n    assert total([]) == 0\n\n@pytest.mark.parametrize(\"raw, expected\", [(\"1,5\", 1.5), (\"\", None)])\ndef test_parse(raw, expected):\n    assert parse(raw) == expected\n\ndef test_bad_value():\n    with pytest.raises(ValueError):\n        parse(\"abc\")\n```\n\n- Test the normal case, the edges (empty, one, limits) and the errors.\n- A function without side effects is easy to test. Keep reading and writing at the outside, logic in the middle.\n- Type hints are not checked when the program runs. They help the reader, the editor and tools such as mypy.",
+   "tasks": [
+    {
+     "id": "d12-p01",
+     "type": "python",
+     "title": "Who called what?",
+     "topic": "decorators, functools.wraps",
+     "brief": "Write a decorator that records calls.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write a decorator `logged(calls)`. `calls` is a list. Every call of the decorated function appends a dict:\n\n```\ncalls = []\n\n@logged(calls)\ndef add(a, b=0):\n    \"\"\"Adds two numbers.\"\"\"\n    return a + b\n\nadd(2, b=3)      ->  5\ncalls            ->  [{\"name\": \"add\", \"args\": (2,), \"kwargs\": {\"b\": 3}, \"ok\": True}]\n```\n\n- the result of the function is returned unchanged\n- if the function raises, `ok` is `False`, and the exception goes on\n- the name and the docstring of the function are kept",
+     "starter": "import functools\n\n\ndef logged(calls):\n    pass",
+     "hints": [
+      "A decorator with an argument is a function that returns a decorator: three nested `def`.",
+      "Put `@functools.wraps(func)` above the inner wrapper.",
+      "Append the record first and set `ok` to True after the call."
+     ],
+     "tests": [
+      {
+       "name": "result and record",
+       "code": "calls = []\n@logged(calls)\ndef add(a, b=0):\n    return a + b\nexpect(add(2, b=3), 5, 'add(2, b=3)')\nexpect(calls, [{'name': 'add', 'args': (2,), 'kwargs': {'b': 3}, 'ok': True}], 'calls')"
+      },
+      {
+       "name": "exceptions pass through",
+       "code": "calls = []\n@logged(calls)\ndef bad(x):\n    raise KeyError(x)\nexpect_raises(KeyError, lambda: bad(1))\nexpect(calls, [{'name': 'bad', 'args': (1,), 'kwargs': {}, 'ok': False}], 'calls')"
+      },
+      {
+       "name": "name and docstring",
+       "code": "@logged([])\ndef f():\n    'my doc'\nexpect((f.__name__, f.__doc__), ('f', 'my doc'), '(name, docstring)')"
+      },
+      {
+       "name": "two functions, one list",
+       "code": "calls = []\n@logged(calls)\ndef a(): return 1\n@logged(calls)\ndef b(): return 2\nb(); a()\nexpect([c['name'] for c in calls], ['b', 'a'], 'names')"
+      }
+     ],
+     "solution": "import functools\n\n\ndef logged(calls):\n    def decorator(func):\n        @functools.wraps(func)\n        def wrapper(*args, **kwargs):\n            record = {\"name\": func.__name__, \"args\": args, \"kwargs\": kwargs, \"ok\": False}\n            calls.append(record)\n            result = func(*args, **kwargs)\n            record[\"ok\"] = True\n            return result\n        return wrapper\n    return decorator",
+     "explain": "Three levels: `logged(calls)` takes the settings, `decorator(func)` takes the function, `wrapper(...)` runs at every call. Each level is a closure over the one outside. Because `ok` starts as False and is set only after success, no try block is needed. Airflow's `@task` and pytest's `@fixture` are decorators of the same kind."
+    },
+    {
+     "id": "d12-p02",
+     "type": "python",
+     "kind": "fix",
+     "title": "The decorator that ate the result",
+     "topic": "decorator pitfalls",
+     "brief": "Fix a decorator that breaks the decorated function.",
+     "minutes": 5,
+     "level": 2,
+     "ticket": "After somebody added `@timed`, every function returns `None`, and the logs show the name `wrapper` everywhere. Functions with parameters crash.\n\nFix `timed`. It must call `report(name, seconds)` after every successful call and must not change anything else.",
+     "starter": "import time\n\n\ndef timed(report):\n    def decorator(func):\n        def wrapper():\n            start = time.perf_counter()\n            func()\n            report(func.__name__, time.perf_counter() - start)\n        return wrapper\n    return decorator",
+     "hints": [
+      "What does `wrapper` return?",
+      "Which arguments does `wrapper` accept?",
+      "`@functools.wraps(func)` copies the name and the docstring."
+     ],
+     "tests": [
+      {
+       "name": "returns the result",
+       "code": "@timed(lambda n, s: None)\ndef f(): return 42\nexpect(f(), 42, 'f()')"
+      },
+      {
+       "name": "accepts parameters",
+       "code": "@timed(lambda n, s: None)\ndef add(a, b=1): return a + b\nexpect((add(1), add(1, b=5)), (2, 6), '(add(1), add(1, b=5))')"
+      },
+      {
+       "name": "keeps the name",
+       "code": "@timed(lambda n, s: None)\ndef load_orders(): pass\nexpect(load_orders.__name__, 'load_orders', '__name__')"
+      },
+      {
+       "name": "reports name and time",
+       "code": "seen = []\n@timed(lambda n, s: seen.append((n, s >= 0)))\ndef job(): return 1\njob()\nexpect(seen, [('job', True)], 'calls of report')"
+      }
+     ],
+     "solution": "import functools\nimport time\n\n\ndef timed(report):\n    def decorator(func):\n        @functools.wraps(func)\n        def wrapper(*args, **kwargs):\n            start = time.perf_counter()\n            result = func(*args, **kwargs)\n            report(func.__name__, time.perf_counter() - start)\n            return result\n        return wrapper\n    return decorator",
+     "explain": "A wrapper replaces the original function completely, so it has to do everything the original did: accept the same arguments, return the result, keep the name. `*args, **kwargs`, `return result` and `functools.wraps` are the three lines everybody forgets once."
+    },
+    {
+     "id": "d12-p03",
+     "type": "python",
+     "title": "Write tests that catch bugs",
+     "topic": "thinking in test cases",
+     "brief": "Your tests must accept the right function and unmask five wrong ones.",
+     "minutes": 11,
+     "level": 3,
+     "ticket": "This time you do not write the function, you write the **tests**. The specification of `discount_price(price, pct)`:\n\n- returns the price after a discount of `pct` percent, rounded to 2 decimals\n- `pct` must be between 0 and 100, both allowed; otherwise it raises `ValueError`\n- a negative price raises `ValueError`; a price of 0 is allowed\n\nWrite `check(discount_price)`. It calls the function with well-chosen values and raises `AssertionError` if something is wrong. For a correct function it simply ends.\n\nThe site runs your `check` against a correct version and against five versions with typical bugs. Every bug must be caught.",
+     "starter": "def check(discount_price):\n    assert discount_price(100, 10) == 90",
+     "hints": [
+      "Which values lie exactly on a border of the specification?",
+      "For the errors, write a small helper that returns True when `ValueError` is raised.",
+      "Choose a price and a percentage whose exact result has more than two decimals, for example 9.99 and 15."
+     ],
+     "tests": [
+      {
+       "name": "accepts the correct function",
+       "code": "def good(price, pct):\n    if price < 0 or not 0 <= pct <= 100: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\ntry:\n    check(good)\nexcept Exception as e:\n    raise AssertionError('your check rejects a correct function: ' + type(e).__name__ + ' ' + str(e))"
+      },
+      {
+       "name": "catches: no rounding",
+       "code": "def bug(price, pct):\n    if price < 0 or not 0 <= pct <= 100: raise ValueError('bad')\n    return price * (100 - pct) / 100\ntry: check(bug)\nexcept AssertionError: pass\nelse: raise AssertionError('a function that never rounds passed your tests')"
+      },
+      {
+       "name": "catches: 100 percent refused",
+       "code": "def bug(price, pct):\n    if price < 0 or not 0 <= pct < 100: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\ntry: check(bug)\nexcept (AssertionError, ValueError): pass\nelse: raise AssertionError('a function that refuses 100 percent passed your tests')"
+      },
+      {
+       "name": "catches: negative percent accepted",
+       "code": "def bug(price, pct):\n    if price < 0 or pct > 100: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\ntry: check(bug)\nexcept AssertionError: pass\nelse: raise AssertionError('a function that accepts -5 percent passed your tests')"
+      },
+      {
+       "name": "catches: more than 100 percent accepted",
+       "code": "def bug(price, pct):\n    if price < 0 or pct < 0: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\ntry: check(bug)\nexcept AssertionError: pass\nelse: raise AssertionError('a function that accepts 120 percent passed your tests')"
+      },
+      {
+       "name": "catches: a price of 0 refused, negative price accepted",
+       "code": "def bug1(price, pct):\n    if price <= 0 or not 0 <= pct <= 100: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\ndef bug2(price, pct):\n    if not 0 <= pct <= 100: raise ValueError('bad')\n    return round(price * (100 - pct) / 100, 2)\nfor bug, text in ((bug1, 'refuses a price of 0'), (bug2, 'accepts a negative price')):\n    try: check(bug)\n    except (AssertionError, ValueError): pass\n    else: raise AssertionError('a function that ' + text + ' passed your tests')"
+      }
+     ],
+     "solution": "def raises_value_error(func, *args):\n    try:\n        func(*args)\n    except ValueError:\n        return True\n    return False\n\n\ndef check(discount_price):\n    assert discount_price(100, 10) == 90\n    assert discount_price(9.99, 15) == 8.49          # needs rounding\n    assert discount_price(100, 0) == 100             # lower limit\n    assert discount_price(100, 100) == 0             # upper limit\n    assert discount_price(0, 50) == 0                # smallest price\n    assert raises_value_error(discount_price, 100, -1)\n    assert raises_value_error(discount_price, 100, 101)\n    assert raises_value_error(discount_price, -1, 10)",
+     "explain": "Good tests sit at the borders: exactly 0, exactly 100, just outside, the smallest value, something that needs rounding. With pytest, each line would be its own test function or a row in `parametrize`, and the last three would use `pytest.raises(ValueError)`. Testing tools that plant such bugs automatically are called mutation testers."
+    },
+    {
+     "id": "d12-p04",
+     "type": "python",
+     "title": "Settings from the environment",
+     "topic": "type conversion, dataclass, clear errors",
+     "brief": "Build a typed configuration object.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Pipelines read their settings from environment variables, which are always text. Write a frozen dataclass `Config` and a function `load_config(env)`, where `env` is a dict of texts:\n\n| variable | field | type | rule |\n|---|---|---|---|\n| `DB_SERVER` | `server` | str | required |\n| `BATCH_SIZE` | `batch_size` | int | default 1000, must be 1 or more |\n| `DRY_RUN` | `dry_run` | bool | default False; `1`, `true`, `yes` mean True, `0`, `false`, `no` mean False, any case |\n| `REGIONS` | `regions` | tuple of int | default empty; `1, 5,9` gives `(1, 5, 9)` |\n\nIf something is missing or invalid, raise **one** `ValueError` whose text names **all** wrong variables, separated by `, ` in the order of the table: `invalid settings: DB_SERVER, BATCH_SIZE`.",
+     "starter": "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Config:\n    server: str\n\n\ndef load_config(env):\n    pass",
+     "hints": [
+      "Give the optional fields defaults in the dataclass and pass only the values you have: `Config(**values)`.",
+      "One small parse function per type, each raising `ValueError`.",
+      "Collect the names of the wrong variables in a list and raise once at the end."
+     ],
+     "tests": [
+      {
+       "name": "only the required one",
+       "code": "expect(load_config({'DB_SERVER': 'localhost'}), Config(server='localhost', batch_size=1000, dry_run=False, regions=()), 'load_config(...)')"
+      },
+      {
+       "name": "everything set",
+       "code": "expect(load_config({'DB_SERVER': 'db1', 'BATCH_SIZE': '250', 'DRY_RUN': 'Yes', 'REGIONS': '1, 5,9'}), Config(server='db1', batch_size=250, dry_run=True, regions=(1, 5, 9)), 'load_config(...)')"
+      },
+      {
+       "name": "false is really False",
+       "code": "expect([load_config({'DB_SERVER': 'x', 'DRY_RUN': v}).dry_run for v in ('false', '0', 'No')], [False, False, False], 'dry_run')"
+      },
+      {
+       "name": "all errors at once",
+       "code": "try:\n    load_config({'BATCH_SIZE': '0', 'DRY_RUN': 'maybe'})\nexcept ValueError as e:\n    expect(str(e), 'invalid settings: DB_SERVER, BATCH_SIZE, DRY_RUN', 'error text')\nelse:\n    raise AssertionError('no ValueError was raised')"
+      },
+      {
+       "name": "text instead of a number",
+       "code": "try:\n    load_config({'DB_SERVER': 'x', 'BATCH_SIZE': 'many', 'REGIONS': '1,b'})\nexcept ValueError as e:\n    expect(str(e), 'invalid settings: BATCH_SIZE, REGIONS', 'error text')\nelse:\n    raise AssertionError('no ValueError was raised')"
+      },
+      {
+       "name": "frozen",
+       "code": "c = load_config({'DB_SERVER': 'x'})\ndef change(): c.server = 'y'\nexpect_raises(AttributeError, change)"
+      }
+     ],
+     "solution": "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Config:\n    server: str\n    batch_size: int = 1000\n    dry_run: bool = False\n    regions: tuple[int, ...] = ()\n\n\ndef parse_server(text):\n    if not text.strip():\n        raise ValueError(\"empty\")\n    return text.strip()\n\n\ndef parse_batch(text):\n    size = int(text)\n    if size < 1:\n        raise ValueError(\"too small\")\n    return size\n\n\ndef parse_bool(text):\n    try:\n        return {\"1\": True, \"true\": True, \"yes\": True, \"0\": False, \"false\": False, \"no\": False}[text.strip().lower()]\n    except KeyError:\n        raise ValueError(\"not a yes/no value\") from None\n\n\ndef parse_regions(text):\n    return tuple(int(part) for part in text.split(\",\") if part.strip())\n\n\nSETTINGS = [\n    (\"DB_SERVER\", \"server\", parse_server, True),\n    (\"BATCH_SIZE\", \"batch_size\", parse_batch, False),\n    (\"DRY_RUN\", \"dry_run\", parse_bool, False),\n    (\"REGIONS\", \"regions\", parse_regions, False),\n]\n\n\ndef load_config(env):\n    values, wrong = {}, []\n    for variable, field, parse, required in SETTINGS:\n        if variable not in env:\n            if required:\n                wrong.append(variable)\n            continue\n        try:\n            values[field] = parse(env[variable])\n        except ValueError:\n            wrong.append(variable)\n    if wrong:\n        raise ValueError(\"invalid settings: \" + \", \".join(wrong))\n    return Config(**values)",
+     "explain": "`bool(\"false\")` is True, because every non-empty text is true; that bug has deleted production tables. Reporting all mistakes at once saves the operator several restarts. `frozen=True` guarantees that nobody changes the settings halfway through the run. Passwords come from the environment or a secret store, never from the code."
+    },
+    {
+     "id": "d12-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Which one runs first?",
+     "topic": "decorator order",
+     "minutes": 3,
+     "ticket": "```python\ndef star(func):\n    return lambda: \"*\" + func() + \"*\"\n\ndef shout(func):\n    return lambda: func().upper()\n\n@star\n@shout\ndef name():\n    return \"aziz\"\n\nprint(name())\n```",
+     "questions": [
+      {
+       "prompt": "What is printed?",
+       "type": "value",
+       "accept": [
+        "*AZIZ*"
+       ],
+       "explain": "The decorator nearest to the function is applied first: `name = star(shout(name))`. So the text is upper-cased inside and gets its stars outside."
+      },
+      {
+       "prompt": "When does the code of a decorator itself (`star(...)`) run?",
+       "type": "choice",
+       "options": [
+        "Once, when the function is defined",
+        "At every call of the function",
+        "Only when the module ends"
+       ],
+       "answer": 0,
+       "explain": "`@star` runs at definition time. Only the inner function that it returns runs at every call."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d12-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between a clustered and a nonclustered index?",
+       "a": "The clustered index **is** the table: the rows themselves are stored in the order of its key, so there can be only one. A nonclustered index is a separate, sorted copy of some columns that points back to the row by the clustered key. A table can have many.\n\nA nonclustered index that contains all columns a query needs is a covering index for it; otherwise SQL Server has to do a key lookup for each row.",
+       "topic": "indexes"
+      },
+      {
+       "q": "A query suddenly became slow. What do you do?",
+       "a": "First I measure: actual execution plan, logical reads, duration, and I ask what changed: more data, a new release, other parameters. In the plan I look for scans of big tables, key lookups with many rows, sorts that spill, and big gaps between estimated and actual rows.\n\nThen I fix the cause: make conditions SARGable, add or change an index, refresh statistics, or rewrite the query. I change one thing at a time and measure again.",
+       "topic": "performance"
+      },
+      {
+       "q": "How do you test your data pipelines?",
+       "a": "Three levels. Unit tests with pytest for the pure functions: parsing, cleaning, business rules, with edge cases. An integration test that runs the pipeline on a small fixed input and compares the output table, including a second run to prove that it is idempotent.\n\nAnd checks on the real data after each load: row counts, uniqueness, missing values, totals against the source.",
+       "topic": "testing"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d12-b01",
+     "type": "python",
+     "title": "Build your own mini pytest",
+     "topic": "introspection, exceptions, context managers",
+     "brief": "A tiny test framework in forty lines.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "You understand a tool best after building a small version of it. Write:\n\n**`raises(error_type)`**: a context manager for `with raises(ValueError): ...`. If the block raises that type (or a subclass), all is well. If nothing is raised, it raises `AssertionError(\"ValueError was not raised\")`. Other exceptions pass through.\n\n**`parametrize(cases)`**: a decorator that stores the list of argument tuples on the function (use the attribute `cases`).\n\n**`run_tests(namespace)`**: gets a dict of names and objects (like `globals()`) and runs every **callable** whose name starts with `test_`, in alphabetical order. A parametrized test runs once per case, named `test_x[0]`, `test_x[1]` and so on. It returns:\n\n```\n{\"passed\": 2, \"failed\": 1, \"errors\": 1,\n \"report\": [(\"test_a\", \"passed\", \"\"), (\"test_b\", \"failed\", \"1 is not 2\"), (\"test_c\", \"error\", \"KeyError: 'x'\"), ...]}\n```\n\n- `failed`: an `AssertionError`, with its text as the message\n- `error`: any other exception, with the message `Type: text`\n- one failing test must not stop the others",
+     "starter": "from contextlib import contextmanager\n\n\n@contextmanager\ndef raises(error_type):\n    yield\n\n\ndef parametrize(cases):\n    pass\n\n\ndef run_tests(namespace):\n    pass",
+     "hints": [
+      "In `raises`, wrap the `yield` in `try ... except error_type: return` and raise the AssertionError after it.",
+      "`func.cases = cases` stores data on the function object.",
+      "Put the try/except into a helper that returns `(status, message)`."
+     ],
+     "tests": [
+      {
+       "name": "passed, failed and error",
+       "code": "def test_a(): assert True\ndef test_b(): assert 1 == 2, '1 is not 2'\ndef test_c(): {}['x']\nr = run_tests({'test_c': test_c, 'test_a': test_a, 'test_b': test_b, 'helper': test_a})\nexpect(r, {'passed': 1, 'failed': 1, 'errors': 1, 'report': [('test_a', 'passed', ''), ('test_b', 'failed', '1 is not 2'), ('test_c', 'error', \"KeyError: 'x'\")]}, 'run_tests(...)')"
+      },
+      {
+       "name": "things that are not functions are ignored",
+       "code": "expect(run_tests({'test_data': [1, 2], 'x': 1})['report'], [], 'report')"
+      },
+      {
+       "name": "raises",
+       "code": "with raises(ValueError):\n    int('abc')\ntry:\n    with raises(ValueError):\n        pass\nexcept AssertionError as e:\n    expect(str(e), 'ValueError was not raised', 'message')\nelse:\n    raise AssertionError('a block without an exception must fail')"
+      },
+      {
+       "name": "raises: subclasses and other types",
+       "code": "with raises(LookupError):\n    {}['x']\ntry:\n    with raises(ValueError):\n        {}['x']\nexcept KeyError:\n    pass\nelse:\n    raise AssertionError('the KeyError should pass through')"
+      },
+      {
+       "name": "parametrize",
+       "code": "@parametrize([(1, 1), (2, 5), (3, 9)])\ndef test_square(n, expected):\n    assert n * n == expected, f'{n * n} != {expected}'\nr = run_tests({'test_square': test_square})\nexpect(r['report'], [('test_square[0]', 'passed', ''), ('test_square[1]', 'failed', '4 != 5'), ('test_square[2]', 'passed', '')], 'report')\nexpect((r['passed'], r['failed'], r['errors']), (2, 1, 0), 'counts')"
+      },
+      {
+       "name": "a decorated function still works normally",
+       "code": "@parametrize([(1,)])\ndef test_x(n): return n + 1\nexpect(test_x(4), 5, 'direct call')"
+      }
+     ],
+     "solution": "from contextlib import contextmanager\n\n\n@contextmanager\ndef raises(error_type):\n    try:\n        yield\n    except error_type:\n        return\n    raise AssertionError(f\"{error_type.__name__} was not raised\")\n\n\ndef parametrize(cases):\n    def decorator(func):\n        func.cases = list(cases)\n        return func\n    return decorator\n\n\ndef run_one(func, args):\n    try:\n        func(*args)\n    except AssertionError as error:\n        return \"failed\", str(error)\n    except Exception as error:\n        return \"error\", f\"{type(error).__name__}: {error}\"\n    return \"passed\", \"\"\n\n\ndef run_tests(namespace):\n    report = []\n    for name in sorted(namespace):\n        func = namespace[name]\n        if not name.startswith(\"test_\") or not callable(func):\n            continue\n        if hasattr(func, \"cases\"):\n            for i, args in enumerate(func.cases):\n                report.append((f\"{name}[{i}]\", *run_one(func, args)))\n        else:\n            report.append((name, *run_one(func, ())))\n    counts = {\"passed\": 0, \"failed\": 0, \"error\": 0}\n    for _, status, _ in report:\n        counts[status] += 1\n    return {\"passed\": counts[\"passed\"], \"failed\": counts[\"failed\"], \"errors\": counts[\"error\"], \"report\": report}",
+     "explain": "Collect by name, run in isolation, catch everything, report at the end: that is what pytest does, plus twenty years of comfort. Functions are objects, so a decorator may simply attach data to them. From now on, install the real one (`pip install pytest`) and give every project a `tests` folder; interviewers look for it on GitHub."
+    },
+    {
+     "id": "d12-b01s",
+     "type": "sql",
+     "title": "Customer 360 without a scan",
+     "topic": "SARGable filters, several aggregates per customer",
+     "brief": "One row of key figures for each customer of a list.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "The support screen opens a customer in one second or people complain. Build the query behind it for the customers **340, 387, 500, 559 and 1131**. All conditions must compare plain columns.\n\n- `customer_id`, `full_name`\n- `orders_12m`: orders placed from `2025-07-01` (included) to `2026-07-01` (excluded)\n- `last_order`: date and time of the latest order ever\n- `open_orders`: orders with status `processing` or `shipped`\n- `wallet_balance`: balance, or NULL without a wallet\n- `avg_rating`: average rating of their reviews with 2 decimals, or NULL without reviews\n- sorted by `customer_id`\n\nBeware of fan-out: orders and reviews are two different children of the customer.",
+     "starter": "-- Your query",
+     "hints": [
+      "One derived table for the orders and one for the reviews, each grouped by customer.",
+      "The conditions of `orders_12m` go into a CASE, because `last_order` needs all orders.",
+      "`AVG(1.0 * rating)`"
+     ],
+     "solution": "SELECT c.customer_id,\n       CONCAT(c.first_name, ' ', c.last_name) AS full_name,\n       o.orders_12m,\n       o.last_order,\n       o.open_orders,\n       w.balance AS wallet_balance,\n       r.avg_rating\nFROM core.customers AS c\nLEFT JOIN (SELECT customer_id,\n                  SUM(CASE WHEN order_date >= '20250701' AND order_date < '20260701' THEN 1 ELSE 0 END) AS orders_12m,\n                  MAX(order_date) AS last_order,\n                  SUM(CASE WHEN status IN ('processing', 'shipped') THEN 1 ELSE 0 END) AS open_orders\n           FROM market.orders\n           WHERE customer_id IN (340, 387, 500, 559, 1131)\n           GROUP BY customer_id) AS o ON o.customer_id = c.customer_id\nLEFT JOIN (SELECT customer_id,\n                  CAST(AVG(1.0 * rating) AS DECIMAL(4,2)) AS avg_rating\n           FROM market.reviews\n           WHERE customer_id IN (340, 387, 500, 559, 1131)\n           GROUP BY customer_id) AS r ON r.customer_id = c.customer_id\nLEFT JOIN pay.wallets AS w ON w.customer_id = c.customer_id\nWHERE c.customer_id IN (340, 387, 500, 559, 1131)\nORDER BY c.customer_id;",
+     "explain": "Each child table is reduced to one row per customer before the join, so nothing multiplies. All filters are SARGable; with an index on `orders (customer_id) INCLUDE (order_date, status)` and one on `reviews (customer_id)`, the server touches a few pages instead of whole tables. `AVG(rating)` of a TINYINT would return a whole number, hence `1.0 *`.",
+     "pg": "`COUNT(*) FILTER (WHERE ...)` for the conditional counts.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    }
+   ]
+  }
+ ]
+}

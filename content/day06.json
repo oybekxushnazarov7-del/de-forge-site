@@ -1,0 +1,644 @@
+{
+ "id": "d06",
+ "title": "Window functions II and the collections toolbox",
+ "intro": "Now rows start to look at their neighbours: previous month, running balance, moving average. In Python you meet the tools that replace twenty lines of loops, and generators, which let you process files of any size.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: neighbours and running values",
+   "cheat": "```\nLAG(x)  OVER (PARTITION BY k ORDER BY t)          -- value from the previous row (NULL on the first)\nLEAD(x, 1, 0) OVER (ORDER BY t)                   -- next row, 0 when there is none\n\nSUM(x) OVER (PARTITION BY k ORDER BY t\n             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)      -- running total\nAVG(x) OVER (ORDER BY d ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)   -- 7-row moving average\nNTILE(4) OVER (ORDER BY revenue DESC)                                -- quartiles\nFIRST_VALUE(x) OVER (PARTITION BY k ORDER BY t)\nLAST_VALUE(x)  OVER (PARTITION BY k ORDER BY t\n                     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)\n```\n\n- With `ORDER BY` in the window and **no frame**, SQL Server uses `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Rows with equal order values are then added together, and `LAST_VALUE` returns the current row. Write the `ROWS` frame explicitly.\n- `6 PRECEDING` means six **rows**, not six days. If days can be missing, join to `core.calendar` first.\n- Growth in percent: `100.0 * (x - prev) / NULLIF(prev, 0)`. `NULLIF` prevents division by zero.",
+   "tasks": [
+    {
+     "id": "d06-s01",
+     "type": "sql",
+     "title": "Running revenue",
+     "topic": "SUM() OVER with a frame",
+     "brief": "Daily revenue in June with a running total.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For **June 2026**, return one row per day with successful payments:\n\n- `pay_day`\n- `day_total`: sum of `amount`\n- `running_total`: sum from the first of June up to and including this day\n- sorted by `pay_day`",
+     "starter": "-- Your query",
+     "hints": [
+      "First a CTE with one row per day.",
+      "`SUM(day_total) OVER (ORDER BY pay_day ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`"
+     ],
+     "solution": "WITH daily AS (\n    SELECT CAST(paid_at AS DATE) AS pay_day, SUM(amount) AS day_total\n    FROM pay.payments\n    WHERE status = 'success'\n      AND paid_at >= '20260601'\n      AND paid_at <  '20260701'\n    GROUP BY CAST(paid_at AS DATE)\n)\nSELECT pay_day,\n       day_total,\n       SUM(day_total) OVER (ORDER BY pay_day\n                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total\nFROM daily\nORDER BY pay_day;",
+     "explain": "Aggregate to days first, then let the window run over the days. The frame reads almost like English: from the first row up to the current one. Before window functions, this took a self join that read the table again for every row.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s02",
+     "type": "sql",
+     "title": "Month over month",
+     "topic": "LAG and growth rates",
+     "brief": "Orders per month in 2025 with growth against the month before.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For every month of **2025**:\n\n- `month_no`\n- `orders`: number of orders placed\n- `prev_orders`: orders of the previous month (NULL for January)\n- `growth_pct`: change against the previous month in percent, rounded to 1 decimal\n- sorted by `month_no`",
+     "starter": "-- Your query",
+     "hints": [
+      "One row per month first.",
+      "`LAG(orders) OVER (ORDER BY month_no)` is the previous month's value.",
+      "Multiply by `100.0` so that the division is not an integer division."
+     ],
+     "solution": "WITH monthly AS (\n    SELECT MONTH(order_date) AS month_no, COUNT(*) AS orders\n    FROM market.orders\n    WHERE order_date >= '20250101'\n      AND order_date <  '20260101'\n    GROUP BY MONTH(order_date)\n)\nSELECT month_no,\n       orders,\n       LAG(orders) OVER (ORDER BY month_no) AS prev_orders,\n       CAST(ROUND(100.0 * (orders - LAG(orders) OVER (ORDER BY month_no))\n                  / NULLIF(LAG(orders) OVER (ORDER BY month_no), 0), 1) AS DECIMAL(6,1)) AS growth_pct\nFROM monthly\nORDER BY month_no;",
+     "explain": "`LAG` fetches a value from the previous row, so no self join is needed. January has no previous row and the NULL travels through the calculation, which is the honest answer. `NULLIF(x, 0)` turns a zero into NULL, so a month after an empty one cannot cause a division error.",
+     "pg": "Identical in PostgreSQL; use `EXTRACT(MONTH FROM order_date)` instead of `MONTH()`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s03",
+     "type": "sql",
+     "title": "Seven-day average without holes",
+     "topic": "calendar join, moving average",
+     "brief": "A moving average that counts days without orders as zero.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "Orders delivered to region **13** are rare; many days have none. For **May 2026** the operations chart needs every day of the month:\n\n- `date_key`\n- `orders`: number of orders placed that day for `delivery_region_id = 13`, **0** when there are none\n- `avg_7d`: average of `orders` over this day and the 6 days before it, rounded to 2 decimals\n- sorted by `date_key`; 31 rows\n\nFor the first days of May, average only the days of May available so far. Use `core.calendar`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Start from `core.calendar` for May and LEFT JOIN the orders of each day.",
+      "Count `o.order_id`, not `*`, to get zeros.",
+      "`AVG(1.0 * orders) OVER (ORDER BY date_key ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)`"
+     ],
+     "solution": "WITH daily AS (\n    SELECT c.date_key, COUNT(o.order_id) AS orders\n    FROM core.calendar AS c\n    LEFT JOIN market.orders AS o\n           ON o.order_date >= c.date_key\n          AND o.order_date <  DATEADD(DAY, 1, c.date_key)\n          AND o.delivery_region_id = 13\n    WHERE c.date_key >= '20260501'\n      AND c.date_key <  '20260601'\n    GROUP BY c.date_key\n)\nSELECT date_key,\n       orders,\n       CAST(ROUND(AVG(1.0 * orders) OVER (ORDER BY date_key\n                                          ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 2) AS DECIMAL(6,2)) AS avg_7d\nFROM daily\nORDER BY date_key;",
+     "explain": "A frame counts rows. Without the calendar, \"6 PRECEDING\" would reach back over weeks, because the days without orders are simply not there. The calendar gives you one row per day, the LEFT JOIN fills in the facts, and only then is the moving average correct. `1.0 * orders` matters too: `AVG` of an INT column returns an INT in SQL Server.",
+     "pg": "PostgreSQL can build the calendar on the fly with `generate_series('2026-05-01'::date, '2026-05-31', '1 day')`, and its `AVG` of an integer is not truncated.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s04",
+     "type": "sql",
+     "title": "Pauses between orders",
+     "topic": "LAG with dates",
+     "brief": "The longest breaks in one customer's order history.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Customer **500** has 99 orders. Find the **five longest pauses** between two consecutive orders:\n\n- `order_id`, `order_date` (the order after the pause)\n- `prev_order_date`\n- `days_between`: difference in days between the two dates\n- longest pause first, then `order_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "`LAG(order_date) OVER (ORDER BY order_date, order_id)`",
+      "Calculate the difference in an outer query and take the TOP 5."
+     ],
+     "solution": "WITH x AS (\n    SELECT order_id, order_date,\n           LAG(order_date) OVER (ORDER BY order_date, order_id) AS prev_order_date\n    FROM market.orders\n    WHERE customer_id = 500\n)\nSELECT TOP (5) order_id, order_date, prev_order_date,\n       DATEDIFF(DAY, prev_order_date, order_date) AS days_between\nFROM x\nWHERE prev_order_date IS NOT NULL\nORDER BY days_between DESC, order_id;",
+     "explain": "`LAG` puts two consecutive events on one row, and from there everything is simple arithmetic. The same trick finds late sensor signals, gaps in invoice numbers or idle time in a click stream.",
+     "pg": "`order_date::date - prev_order_date::date` gives the days.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s05",
+     "type": "sql",
+     "title": "Who came back within 30 days?",
+     "topic": "ROW_NUMBER with LEAD",
+     "brief": "The 30-day repeat rate per sign-up channel.",
+     "minutes": 11,
+     "level": 3,
+     "ticket": "Growth wants the **30-day repeat rate**: of the customers who placed their **first order in 2025**, how many placed a **second** order within 30 days after the first? Count all orders, whatever their status.\n\nPer `signup_channel`:\n\n- `signup_channel`\n- `first_buyers`: customers whose first order was in 2025\n- `came_back`: how many of them ordered again within 30 days (`DATEDIFF(DAY, first, second) <= 30`)\n- `repeat_pct`: percentage, rounded to 1 decimal\n- highest `repeat_pct` first, then `signup_channel`",
+     "starter": "-- Your query",
+     "hints": [
+      "Number all orders per customer and add `LEAD(order_date)` in the same CTE.",
+      "Do not filter on 2025 inside the CTE. Ask yourself what would happen to a customer whose first order was in 2024.",
+      "A NULL `next_date` falls into `ELSE 0`."
+     ],
+     "solution": "WITH numbered AS (\n    SELECT o.customer_id, o.order_date,\n           ROW_NUMBER() OVER (PARTITION BY o.customer_id ORDER BY o.order_date, o.order_id) AS rn,\n           LEAD(o.order_date) OVER (PARTITION BY o.customer_id ORDER BY o.order_date, o.order_id) AS next_date\n    FROM market.orders AS o\n)\nSELECT c.signup_channel,\n       COUNT(*) AS first_buyers,\n       SUM(CASE WHEN DATEDIFF(DAY, n.order_date, n.next_date) <= 30 THEN 1 ELSE 0 END) AS came_back,\n       CAST(ROUND(100.0 * SUM(CASE WHEN DATEDIFF(DAY, n.order_date, n.next_date) <= 30 THEN 1 ELSE 0 END)\n                  / COUNT(*), 1) AS DECIMAL(5,1)) AS repeat_pct\nFROM numbered AS n\nJOIN core.customers AS c ON c.customer_id = n.customer_id\nWHERE n.rn = 1\n  AND n.order_date >= '20250101'\n  AND n.order_date <  '20260101'\nGROUP BY c.signup_channel\nORDER BY repeat_pct DESC, c.signup_channel;",
+     "explain": "`rn = 1` finds the first order and `LEAD` has already placed the second one next to it. The 2025 filter belongs outside the CTE: inside, an order from 2024 would be cut off and the customer's second order would look like the first. Filtering before a window function changes its answer.",
+     "pg": "Date difference: `n.next_date::date - n.order_date::date`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s06",
+     "type": "sql",
+     "title": "Wallet statement",
+     "topic": "running balance with signed amounts",
+     "brief": "A bank-style statement with the balance after every transaction.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Build the statement of wallet **514**. Only transactions with status `ok` move money. `topup`, `cashback` and `transfer_in` add to the balance; `purchase`, `transfer_out` and `withdrawal` reduce it.\n\n- `txn_time`, `txn_type`\n- `signed_amount`: positive or negative\n- `balance_after`\n- sorted by `txn_time`, then `txn_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "A CASE turns the amount into plus or minus.",
+      "Running SUM ordered by `txn_time, txn_id`."
+     ],
+     "solution": "WITH moves AS (\n    SELECT txn_id, txn_time, txn_type,\n           CASE WHEN txn_type IN ('topup', 'cashback', 'transfer_in') THEN amount ELSE -amount END AS signed_amount\n    FROM pay.wallet_transactions\n    WHERE wallet_id = 514\n      AND status = 'ok'\n)\nSELECT txn_time, txn_type, signed_amount,\n       SUM(signed_amount) OVER (ORDER BY txn_time, txn_id\n                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance_after\nFROM moves\nORDER BY txn_time, txn_id;",
+     "explain": "Give every movement a sign first; after that the balance is just a running total. The order inside the window must be unique, otherwise two transactions in the same second could be added in either order and the statement would not be reproducible.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The last status is wrong",
+     "topic": "LAST_VALUE and the default frame",
+     "brief": "Fix a LAST_VALUE that returns the current row.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "For every order of customer **559** placed in **2026**, the analyst wants to show the **first** and the **latest** order time of that customer in 2026 next to it. The `last_order` column is wrong: it always repeats the current row.\n\nFix the query. Columns: `order_id`, `order_date`, `first_order`, `last_order`, sorted by `order_date`, then `order_id`.",
+     "starter": "SELECT order_id,\n       order_date,\n       FIRST_VALUE(order_date) OVER (ORDER BY order_date, order_id) AS first_order,\n       LAST_VALUE(order_date)  OVER (ORDER BY order_date, order_id) AS last_order\nFROM market.orders\nWHERE customer_id = 559\n  AND order_date >= '20260101'\nORDER BY order_date, order_id;",
+     "hints": [
+      "What is the default frame when you write ORDER BY without ROWS?",
+      "Add `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`."
+     ],
+     "solution": "SELECT order_id,\n       order_date,\n       FIRST_VALUE(order_date) OVER (ORDER BY order_date, order_id\n                                     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS first_order,\n       LAST_VALUE(order_date) OVER (ORDER BY order_date, order_id\n                                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_order\nFROM market.orders\nWHERE customer_id = 559\n  AND order_date >= '20260101'\nORDER BY order_date, order_id;",
+     "explain": "With an ORDER BY and no frame, the window ends at the **current row**, so the \"last value\" so far is the current row itself. Extend the frame to `UNBOUNDED FOLLOWING`. `FIRST_VALUE` was right only by luck. Here `MIN(order_date) OVER ()` and `MAX(order_date) OVER ()` would be the simplest solution of all.",
+     "pg": "Same behaviour: the default frame is part of the SQL standard.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-s08",
+     "type": "sql",
+     "title": "Quartiles of buyers",
+     "topic": "NTILE",
+     "brief": "Split 2026 buyers into four equal groups by revenue.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Split all customers with **delivered** orders placed in **2026** into four equally large groups by their revenue in these orders, best buyers in group 1 (ties: lower `customer_id` first). Then describe the groups:\n\n- `quartile`\n- `customers`\n- `min_revenue`, `max_revenue`\n- `total_revenue`\n- sorted by `quartile`",
+     "starter": "-- Your query",
+     "hints": [
+      "Revenue per customer first.",
+      "`NTILE(4) OVER (ORDER BY revenue DESC, customer_id)`, then group by the result."
+     ],
+     "solution": "WITH revenue AS (\n    SELECT o.customer_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20260101'\n    GROUP BY o.customer_id\n),\ngrouped AS (\n    SELECT customer_id, revenue,\n           NTILE(4) OVER (ORDER BY revenue DESC, customer_id) AS quartile\n    FROM revenue\n)\nSELECT quartile,\n       COUNT(*) AS customers,\n       MIN(revenue) AS min_revenue,\n       MAX(revenue) AS max_revenue,\n       SUM(revenue) AS total_revenue\nFROM grouped\nGROUP BY quartile\nORDER BY quartile;",
+     "explain": "`NTILE(4)` cuts the sorted rows into four groups of equal size; when the number does not divide evenly, the first groups get one row more. It makes groups of equal **count**, not of equal value. RFM segmentation (recency, frequency, monetary) uses three such columns.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Which frame is it?",
+     "topic": "RANGE versus ROWS",
+     "minutes": 4,
+     "ticket": "A table has three rows. `day` is 1, 2, 2 and `amount` is 10, 20, 30.\n\n```\nSUM(amount) OVER (ORDER BY day)\n```",
+     "questions": [
+      {
+       "prompt": "The frame is not written. What does the row with amount 20 get?",
+       "type": "value",
+       "accept": [
+        "60"
+       ],
+       "explain": "The default is RANGE, and RANGE includes all rows with the same `day`. Both rows of day 2 get 10 + 20 + 30 = 60."
+      },
+      {
+       "prompt": "You add `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. What does the row of day 1 get?",
+       "type": "value",
+       "accept": [
+        "10"
+       ],
+       "explain": "Only its own amount: there is nothing before it."
+      },
+      {
+       "prompt": "With the ROWS frame, what do the two rows of day 2 get?",
+       "type": "choice",
+       "options": [
+        "30 and 60, or 40 and 60, depending on which comes first",
+        "60 and 60",
+        "Always 30 and 60"
+       ],
+       "answer": 0,
+       "explain": "The order inside day 2 is not defined, so either row can come first. Add a unique column to the ORDER BY for a stable result."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: collections and generators",
+   "cheat": "```\nfrom collections import Counter, defaultdict, deque\nfrom itertools import accumulate, chain, groupby, islice, pairwise\nimport heapq\n\nCounter(words).most_common(3)                 # [('error', 12), ...]\ngroups = defaultdict(list); groups[key].append(row)\nwindow = deque(maxlen=7); window.append(x)    # old items fall out on the left\n\nlist(accumulate([1, 2, 3]))                   # [1, 3, 6]\nlist(pairwise(\"abc\"))                         # [('a','b'), ('b','c')]\nheapq.nlargest(3, rows, key=lambda r: r[\"amount\"])\nheapq.merge(sorted_a, sorted_b)               # merge sorted inputs lazily\n\ndef read_rows(lines):                         # a generator: produces values one by one\n    for line in lines:\n        if line.strip():\n            yield line.split(\",\")\n\ntotal = sum(len(row) for row in read_rows(lines))    # generator expression, no list in memory\n```\n\n- A generator can be consumed **once**. After that it is empty, without an error.\n- `groupby` only groups **neighbouring** equal keys, so sort by the key first.\n- Generators chain like pipes: read, parse, filter, aggregate. Memory stays flat, however big the file is.",
+   "tasks": [
+    {
+     "id": "d06-p01",
+     "type": "python",
+     "title": "Top error messages",
+     "topic": "Counter",
+     "brief": "Count the most frequent errors in a log.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Log lines look like `2026-06-01 10:00:01 ERROR timeout while calling bank`. Write `top_errors(lines, n)`:\n\n- use only lines whose third field is `ERROR`\n- the message is everything after `ERROR `\n- return the `n` most frequent messages as a list of tuples `(message, count)`, most frequent first; ties in alphabetical order",
+     "starter": "from collections import Counter\n\n\ndef top_errors(lines, n):\n    pass",
+     "hints": [
+      "`line.split(' ', 3)` gives date, time, level and the message.",
+      "Sort the items by `(-count, message)`."
+     ],
+     "tests": [
+      {
+       "name": "counts and order",
+       "code": "log = ['2026-06-01 10:00:01 ERROR timeout while calling bank', '2026-06-01 10:00:02 INFO started', '2026-06-01 10:00:03 ERROR disk full', '2026-06-01 10:00:04 ERROR timeout while calling bank']\nexpect(top_errors(log, 5), [('timeout while calling bank', 2), ('disk full', 1)], 'top_errors(log, 5)')"
+      },
+      {
+       "name": "ties are alphabetical",
+       "code": "log = ['d t ERROR zeta', 'd t ERROR alpha', 'd t ERROR mid']\nexpect(top_errors(log, 2), [('alpha', 1), ('mid', 1)], 'top_errors(log, 2)')"
+      },
+      {
+       "name": "ERROR inside another message does not count",
+       "code": "log = ['d t INFO no ERROR here', 'd t ERROR real']\nexpect(top_errors(log, 3), [('real', 1)], 'top_errors(log, 3)')"
+      },
+      {
+       "name": "no errors",
+       "code": "expect(top_errors(['d t INFO ok'], 3), [], 'log without errors')"
+      }
+     ],
+     "solution": "from collections import Counter\n\n\ndef top_errors(lines, n):\n    counts = Counter()\n    for line in lines:\n        parts = line.split(\" \", 3)\n        if len(parts) == 4 and parts[2] == \"ERROR\":\n            counts[parts[3]] += 1\n    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:n]",
+     "explain": "`Counter` is a dict that starts every key at 0. `most_common(n)` is handy, but for ties it keeps the order of first appearance, so an explicit sort key is needed for a defined result."
+    },
+    {
+     "id": "d06-p02",
+     "type": "python",
+     "title": "Orders by region and status",
+     "topic": "defaultdict, nested grouping",
+     "brief": "Build a two-level summary from flat rows.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `region_status(rows)`. Each row is a tuple `(region, status, amount)`. Return a plain dict of dicts:\n\n```\n{\"Tashkent\": {\"delivered\": {\"orders\": 2, \"amount\": 300}, \"cancelled\": {...}}, ...}\n```\n\nThe result must consist of ordinary `dict` objects, so that asking for a missing region raises `KeyError` instead of quietly creating it.",
+     "starter": "from collections import defaultdict\n\n\ndef region_status(rows):\n    pass",
+     "hints": [
+      "The factory for the outer level creates another defaultdict: `defaultdict(lambda: defaultdict(...))`.",
+      "Convert both levels with `dict(...)` before returning."
+     ],
+     "tests": [
+      {
+       "name": "two levels",
+       "code": "rows = [('Tashkent', 'delivered', 100), ('Tashkent', 'delivered', 200), ('Tashkent', 'cancelled', 50), ('Bukhara', 'delivered', 70)]\nexpect(region_status(rows), {'Tashkent': {'delivered': {'orders': 2, 'amount': 300}, 'cancelled': {'orders': 1, 'amount': 50}}, 'Bukhara': {'delivered': {'orders': 1, 'amount': 70}}}, 'region_status(rows)')"
+      },
+      {
+       "name": "plain dicts",
+       "code": "r = region_status([('A', 'x', 1)])\nexpect((type(r).__name__, type(r['A']).__name__), ('dict', 'dict'), 'types of the two levels')\nexpect_raises(KeyError, lambda: r['missing'])\nexpect_raises(KeyError, lambda: r['A']['missing'])"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(region_status([]), {}, 'region_status([])')"
+      }
+     ],
+     "solution": "from collections import defaultdict\n\n\ndef region_status(rows):\n    summary = defaultdict(lambda: defaultdict(lambda: {\"orders\": 0, \"amount\": 0}))\n    for region, status, amount in rows:\n        cell = summary[region][status]\n        cell[\"orders\"] += 1\n        cell[\"amount\"] += amount\n    return {region: dict(statuses) for region, statuses in summary.items()}",
+     "explain": "`defaultdict` calls its factory whenever a key is missing, which removes all the \"does it exist yet?\" checks while you build. When you hand the result over, convert it: a defaultdict that leaks out creates empty entries whenever somebody only looks."
+    },
+    {
+     "id": "d06-p03",
+     "type": "python",
+     "title": "Batches from any source",
+     "topic": "generators, islice",
+     "brief": "Yield lists of N items from any iterable, including generators.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "On day 1 you cut a **list** into batches. A loader often reads from a source that has no length: a file, a cursor, a generator.\n\nWrite a generator `batched(items, size)` that yields lists of up to `size` items from **any** iterable. It must not read the whole input first: only as many items as the current batch needs. A `size` below 1 raises `ValueError` as soon as you iterate.",
+     "starter": "def batched(items, size):\n    yield",
+     "hints": [
+      "Get one iterator with `iter(items)` and keep taking from it.",
+      "`list(islice(iterator, size))` takes up to `size` items.",
+      "Stop when that list is empty."
+     ],
+     "tests": [
+      {
+       "name": "a list",
+       "code": "expect(list(batched([1, 2, 3, 4, 5], 2)), [[1, 2], [3, 4], [5]], 'batched([1..5], 2)')"
+      },
+      {
+       "name": "a generator",
+       "code": "expect(list(batched((x * x for x in range(4)), 3)), [[0, 1, 4], [9]], 'batched(generator, 3)')"
+      },
+      {
+       "name": "nothing in, nothing out",
+       "code": "expect(list(batched([], 3)), [], 'batched([], 3)')"
+      },
+      {
+       "name": "lazy: reads only one batch at a time",
+       "code": "import itertools\nseen = []\ndef source():\n    for i in itertools.count():\n        seen.append(i)\n        yield i\ng = batched(source(), 3)\nexpect(next(g), [0, 1, 2], 'first batch of an endless source')\nexpect(len(seen), 3, 'items read for the first batch')"
+      },
+      {
+       "name": "size must be positive",
+       "code": "expect_raises(ValueError, lambda: list(batched([1], 0)))"
+      }
+     ],
+     "solution": "from itertools import islice\n\n\ndef batched(items, size):\n    if size < 1:\n        raise ValueError(\"size must be at least 1\")\n    iterator = iter(items)\n    while batch := list(islice(iterator, size)):\n        yield batch",
+     "explain": "`iter(items)` turns any iterable into an iterator that remembers its position, and `islice` takes the next few items from it. The walrus operator `:=` assigns and tests at the same time; an empty list ends the loop. Python 3.12 has `itertools.batched`, but interviewers like to see this version."
+    },
+    {
+     "id": "d06-p04",
+     "type": "python",
+     "title": "Moving average",
+     "topic": "deque with maxlen",
+     "brief": "Yield the average of the last N values.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Write a generator `moving_average(values, window)` that yields, for every value, the average of this value and up to `window - 1` values before it, rounded to 2 decimals. It is the Python twin of `ROWS BETWEEN n PRECEDING AND CURRENT ROW`.\n\nKeep only the last `window` values in memory.",
+     "starter": "from collections import deque\n\n\ndef moving_average(values, window):\n    yield",
+     "hints": [
+      "`deque(maxlen=window)` never holds more than `window` items.",
+      "Append, then yield `sum(last) / len(last)`."
+     ],
+     "tests": [
+      {
+       "name": "window of 3",
+       "code": "expect(list(moving_average([10, 20, 30, 40], 3)), [10.0, 15.0, 20.0, 30.0], 'moving_average([10, 20, 30, 40], 3)')"
+      },
+      {
+       "name": "window of 1",
+       "code": "expect(list(moving_average([5, 7], 1)), [5.0, 7.0], 'moving_average([5, 7], 1)')"
+      },
+      {
+       "name": "rounding",
+       "code": "expect(list(moving_average([1, 1, 2], 3)), [1.0, 1.0, 1.33], 'moving_average([1, 1, 2], 3)')"
+      },
+      {
+       "name": "works on a generator",
+       "code": "expect(list(moving_average((x for x in [2, 4]), 2)), [2.0, 3.0], 'values from a generator')"
+      },
+      {
+       "name": "empty input",
+       "code": "expect(list(moving_average([], 3)), [], 'moving_average([], 3)')"
+      }
+     ],
+     "solution": "from collections import deque\n\n\ndef moving_average(values, window):\n    last = deque(maxlen=window)\n    for value in values:\n        last.append(value)\n        yield round(sum(last) / len(last), 2)",
+     "explain": "A `deque` with `maxlen` throws away the oldest item by itself. For very large windows, keep a running sum and subtract the item that leaves, so that each step costs the same."
+    },
+    {
+     "id": "d06-p05",
+     "type": "python",
+     "title": "Cut clicks into sessions",
+     "topic": "gaps in time, state in a loop",
+     "brief": "Group events into sessions by a 30-minute pause.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "Web analytics groups clicks into **sessions**: a new session starts when a user was inactive for **more than 30 minutes**.\n\nWrite `sessionize(events, gap_minutes=30)`. `events` is a list of tuples `(user, time)` with ISO times like `2026-06-01T10:05:00`, in any order. Return a list of dicts sorted by `user`, then `start`:\n\n```\n{\"user\": \"a\", \"start\": \"2026-06-01T10:00:00\", \"end\": \"2026-06-01T10:20:00\", \"events\": 3}\n```\n\nA pause of exactly 30 minutes still belongs to the same session.",
+     "starter": "from datetime import datetime, timedelta\n\n\ndef sessionize(events, gap_minutes=30):\n    pass",
+     "hints": [
+      "Sort the events; tuples sort by user first, then by time.",
+      "Remember the previous user and time.",
+      "`datetime.fromisoformat(text)` and a `timedelta` do the comparison."
+     ],
+     "tests": [
+      {
+       "name": "one user, two sessions",
+       "code": "ev = [('a', '2026-06-01T10:00:00'), ('a', '2026-06-01T10:20:00'), ('a', '2026-06-01T11:00:00')]\nexpect(sessionize(ev), [{'user': 'a', 'start': '2026-06-01T10:00:00', 'end': '2026-06-01T10:20:00', 'events': 2}, {'user': 'a', 'start': '2026-06-01T11:00:00', 'end': '2026-06-01T11:00:00', 'events': 1}], 'sessionize(events)')"
+      },
+      {
+       "name": "exactly 30 minutes is the same session",
+       "code": "ev = [('a', '2026-06-01T10:00:00'), ('a', '2026-06-01T10:30:00')]\nexpect(len(sessionize(ev)), 1, 'number of sessions')"
+      },
+      {
+       "name": "one second more starts a new one",
+       "code": "ev = [('a', '2026-06-01T10:00:00'), ('a', '2026-06-01T10:30:01')]\nexpect(len(sessionize(ev)), 2, 'number of sessions')"
+      },
+      {
+       "name": "several users, unsorted",
+       "code": "ev = [('b', '2026-06-01T09:05:00'), ('a', '2026-06-01T09:10:00'), ('b', '2026-06-01T09:00:00'), ('a', '2026-06-01T09:00:00')]\nexpect([(s['user'], s['start'][11:16], s['events']) for s in sessionize(ev)], [('a', '09:00', 2), ('b', '09:00', 2)], 'users, starts and counts')"
+      },
+      {
+       "name": "other gap, over midnight",
+       "code": "ev = [('a', '2026-06-01T23:58:00'), ('a', '2026-06-02T00:01:00')]\nexpect((len(sessionize(ev)), len(sessionize(ev, gap_minutes=2))), (1, 2), 'sessions with gap 30 and gap 2')"
+      },
+      {
+       "name": "no events",
+       "code": "expect(sessionize([]), [], 'sessionize([])')"
+      }
+     ],
+     "solution": "from datetime import datetime, timedelta\n\n\ndef sessionize(events, gap_minutes=30):\n    gap = timedelta(minutes=gap_minutes)\n    sessions = []\n    last_user, last_time = None, None\n    for user, text in sorted(events):\n        time = datetime.fromisoformat(text)\n        if user != last_user or time - last_time > gap:\n            sessions.append({\"user\": user, \"start\": text, \"end\": text, \"events\": 0})\n        current = sessions[-1]\n        current[\"end\"] = text\n        current[\"events\"] += 1\n        last_user, last_time = user, time\n    return sessions",
+     "explain": "Sort by user and time, then compare each event with the previous one: a new user or a long pause opens a new session. ISO timestamps sort correctly as text, so `sorted(events)` is enough. You will write the same logic in SQL on day 9 with `LAG` and a running sum."
+    },
+    {
+     "id": "d06-p06",
+     "type": "python",
+     "kind": "fix",
+     "title": "The report that says zero",
+     "topic": "generators run out",
+     "brief": "Fix a function that reads a generator twice.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "`summary` works in the tests with lists and returns wrong numbers in production, where `amounts` is a **generator**.\n\n```\nsummary(x for x in [10, 20, 30])  ->  {\"count\": 3, \"total\": 60, \"max\": 30}\n```\n\nFix it so that it works for any iterable. An empty input returns `{\"count\": 0, \"total\": 0, \"max\": None}`.",
+     "starter": "def summary(amounts):\n    total = sum(amounts)\n    count = len(list(amounts))\n    biggest = max(amounts, default=None)\n    return {\"count\": count, \"total\": total, \"max\": biggest}",
+     "hints": [
+      "Print `list(gen)` twice for the same generator and compare.",
+      "Calculate all three values in a single loop."
+     ],
+     "tests": [
+      {
+       "name": "generator",
+       "code": "expect(summary(x for x in [10, 20, 30]), {'count': 3, 'total': 60, 'max': 30}, 'summary(generator)')"
+      },
+      {
+       "name": "list",
+       "code": "expect(summary([5, 7]), {'count': 2, 'total': 12, 'max': 7}, 'summary([5, 7])')"
+      },
+      {
+       "name": "negative values",
+       "code": "expect(summary(iter([-5, -7])), {'count': 2, 'total': -12, 'max': -5}, 'summary(iter([-5, -7]))')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(summary(iter([])), {'count': 0, 'total': 0, 'max': None}, 'summary(iter([]))')"
+      }
+     ],
+     "solution": "def summary(amounts):\n    count, total, biggest = 0, 0, None\n    for amount in amounts:\n        count += 1\n        total += amount\n        if biggest is None or amount > biggest:\n            biggest = amount\n    return {\"count\": count, \"total\": total, \"max\": biggest}",
+     "explain": "`sum` consumed the generator completely, so `list` and `max` saw nothing, and no error was raised. `amounts = list(amounts)` at the top would also fix it, at the price of holding everything in memory. One pass over the data is the better habit for large inputs."
+    },
+    {
+     "id": "d06-p07",
+     "type": "python",
+     "title": "Merge sorted logs",
+     "topic": "heapq.merge",
+     "brief": "Combine several sorted logs into one timeline.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Three servers write their own logs, each sorted by time. Write `merge_logs(*logs)` that returns **one** list sorted by time.\n\n- each entry is a tuple `(time, server, message)` with an ISO time\n- entries with the same time keep the order in which the logs were passed in\n- do not concatenate and sort everything; use the fact that the inputs are already sorted",
+     "starter": "import heapq\n\n\ndef merge_logs(*logs):\n    pass",
+     "hints": [
+      "`heapq.merge(*logs, key=...)` accepts any number of sorted inputs.",
+      "Compare by time only, to keep ties in input order."
+     ],
+     "tests": [
+      {
+       "name": "two logs",
+       "code": "a = [('10:00', 's1', 'start'), ('10:05', 's1', 'stop')]\nb = [('10:01', 's2', 'start')]\nexpect(merge_logs(a, b), [('10:00', 's1', 'start'), ('10:01', 's2', 'start'), ('10:05', 's1', 'stop')], 'merge_logs(a, b)')"
+      },
+      {
+       "name": "equal times keep the order of the logs",
+       "code": "a = [('10:00', 'z', 'x')]\nb = [('10:00', 'a', 'y')]\nexpect(merge_logs(a, b), [('10:00', 'z', 'x'), ('10:00', 'a', 'y')], 'merge_logs with equal times')"
+      },
+      {
+       "name": "three logs, one empty",
+       "code": "expect(merge_logs([('1', 'a', '')], [], [('0', 'c', '')]), [('0', 'c', ''), ('1', 'a', '')], 'merge_logs(a, [], c)')"
+      },
+      {
+       "name": "no logs",
+       "code": "expect(merge_logs(), [], 'merge_logs()')"
+      }
+     ],
+     "solution": "import heapq\n\n\ndef merge_logs(*logs):\n    return list(heapq.merge(*logs, key=lambda entry: entry[0]))",
+     "explain": "`heapq.merge` always compares only the front items of the inputs. It is lazy, so it can merge files larger than memory, and it is the final step of an external sort. Without the key, ties would be decided by the server name."
+    },
+    {
+     "id": "d06-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Where did the values go?",
+     "topic": "generators, groupby",
+     "minutes": 4,
+     "ticket": "```python\nfrom itertools import groupby\n\nnumbers = (n for n in [1, 2, 3, 4])\nprint(2 in numbers, list(numbers))\n\nprint([(k, len(list(g))) for k, g in groupby(\"aabba\")])\n```",
+     "questions": [
+      {
+       "prompt": "What does the first `print` show?",
+       "type": "choice",
+       "options": [
+        "True [3, 4]",
+        "True [1, 2, 3, 4]",
+        "True []"
+       ],
+       "answer": 0,
+       "explain": "`in` consumes the generator until it finds 2. The values 1 and 2 are gone; `list` gets the rest."
+      },
+      {
+       "prompt": "What does the second `print` show?",
+       "type": "choice",
+       "options": [
+        "[('a', 2), ('b', 2), ('a', 1)]",
+        "[('a', 3), ('b', 2)]",
+        "[('a', 1), ('b', 2), ('a', 2)]"
+       ],
+       "answer": 0,
+       "explain": "`groupby` groups neighbours only, so the last `a` forms its own group. For real groups, sort by the key first or use a dict."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d06-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "How do you calculate a running total in SQL, and what is a window frame?",
+       "a": "`SUM(amount) OVER (PARTITION BY account ORDER BY txn_time, txn_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`. The frame says which rows around the current one take part in the calculation.\n\nI write `ROWS` explicitly. Without it the default is `RANGE`, which adds up all rows with the same order value at once and is also slower in SQL Server.",
+       "topic": "window functions"
+      },
+      {
+       "q": "How would you calculate month-over-month growth?",
+       "a": "Aggregate to one row per month, then `LAG(revenue) OVER (ORDER BY month)` brings the previous month next to the current one. Growth is `100.0 * (revenue - prev) / NULLIF(prev, 0)`.\n\nTwo details: months without any data must exist as rows, otherwise LAG compares with the wrong month, so I start from a calendar table. And the first month has no previous value, so its growth is NULL.",
+       "topic": "window functions"
+      },
+      {
+       "q": "What is a generator in Python, and when do you use one?",
+       "a": "A function with `yield`. It produces values one at a time and pauses in between, so it needs almost no memory. I use generators to process large files or query results: read, parse and filter as a chain, and only the aggregate stays in memory.\n\nThe trap: a generator can be consumed only once. A second loop over it sees nothing and raises no error.",
+       "topic": "python"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d06-b01",
+     "type": "sql",
+     "title": "ABC analysis",
+     "topic": "cumulative share, CASE, several CTEs",
+     "brief": "Classify products by their cumulative share of revenue.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Purchasing manages stock with an **ABC analysis**. For **delivered** orders placed in **2026**:\n\n1. calculate the revenue of every sold product\n2. sort products by revenue, highest first (ties: lower `product_id` first)\n3. calculate the **cumulative** share of the total revenue, including the current product\n4. class **A**: cumulative share up to and including 80%, **B**: above 80% up to 95%, **C**: the rest\n\nReturn one row per class:\n\n- `abc_class`, `products`, `revenue`\n- `revenue_pct`: share of the total in percent, rounded to 1 decimal\n- sorted by `abc_class`",
+     "starter": "-- Your query",
+     "hints": [
+      "Write and check one CTE at a time.",
+      "Running total: ORDER BY revenue DESC, product_id with a ROWS frame.",
+      "Grand total on every row: `SUM(revenue) OVER ()`."
+     ],
+     "solution": "WITH product_revenue AS (\n    SELECT oi.product_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.order_items AS oi\n    JOIN market.orders AS o ON o.order_id = oi.order_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20260101'\n    GROUP BY oi.product_id\n),\ncumulative AS (\n    SELECT product_id, revenue,\n           SUM(revenue) OVER (ORDER BY revenue DESC, product_id\n                              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running,\n           SUM(revenue) OVER () AS total\n    FROM product_revenue\n),\nclassed AS (\n    SELECT product_id, revenue, total,\n           CASE WHEN running <= 0.80 * total THEN 'A'\n                WHEN running <= 0.95 * total THEN 'B'\n                ELSE 'C'\n           END AS abc_class\n    FROM cumulative\n)\nSELECT abc_class,\n       COUNT(*) AS products,\n       SUM(revenue) AS revenue,\n       CAST(ROUND(100.0 * SUM(revenue) / MAX(total), 1) AS DECIMAL(5,1)) AS revenue_pct\nFROM classed\nGROUP BY abc_class\nORDER BY abc_class;",
+     "explain": "Four steps, four names: revenue, cumulative, class, summary. `SUM(...) OVER ()` puts the grand total on every row, so the class is a simple comparison. In the summary, `MAX(total)` just picks that constant back up. This pattern appears in retail, banking (few clients hold most deposits) and incident analysis.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d06-b02",
+     "type": "python",
+     "title": "Access log pipeline",
+     "topic": "a chain of generators",
+     "brief": "Analyse a web log with small generator steps.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "An API writes one line per request:\n\n```\n2026-06-01T10:00:00 GET /orders/123 200 35\n2026-06-01T10:00:01 POST /payments 500 1200\n```\n\nThe fields are time, method, path, status and duration in milliseconds. Write `analyse(lines)`. It receives any iterable of lines and returns a dict per **endpoint**, sorted by number of requests (highest first), ties by endpoint name:\n\n```\n{\"GET /orders/{id}\": {\"requests\": 2, \"errors\": 0, \"error_pct\": 0.0, \"p95_ms\": 41}, ...}\n```\n\n- the endpoint is `METHOD path`, where every path part made only of digits is replaced by `{id}`, and anything from `?` on is removed\n- `errors`: requests with status 500 or higher; `error_pct` rounded to 1 decimal\n- `p95_ms`: sort the durations and take the value at position `ceil(0.95 * n)` (counting from 1)\n- malformed lines (not five fields, or status/duration not whole numbers) are skipped\n\nUse at least one generator function, so that the lines are never collected into a list.",
+     "starter": "import math\nfrom collections import defaultdict\n\n\ndef parse(lines):\n    yield\n\n\ndef analyse(lines):\n    pass",
+     "hints": [
+      "Three small functions: one for the endpoint name, one generator for parsing, one for the report.",
+      "`part.isdigit()` recognises the ids between slashes.",
+      "Position `ceil(0.95 * n)` counted from 1 is index `ceil(0.95 * n) - 1`."
+     ],
+     "tests": [
+      {
+       "name": "ids are replaced and requests counted",
+       "code": "log = ['2026-06-01T10:00:00 GET /orders/123 200 35', '2026-06-01T10:00:01 GET /orders/77?full=1 200 41', '2026-06-01T10:00:02 POST /payments 500 1200']\nexpect(analyse(log), {'GET /orders/{id}': {'requests': 2, 'errors': 0, 'error_pct': 0.0, 'p95_ms': 41}, 'POST /payments': {'requests': 1, 'errors': 1, 'error_pct': 100.0, 'p95_ms': 1200}}, 'analyse(log)')"
+      },
+      {
+       "name": "order of the result",
+       "code": "log = ['t GET /b 200 1', 't GET /a 200 1', 't GET /c 200 1', 't GET /c 200 1']\nexpect(list(analyse(log)), ['GET /c', 'GET /a', 'GET /b'], 'order of the endpoints')"
+      },
+      {
+       "name": "95th percentile",
+       "code": "log = ['t GET /x 200 %d' % i for i in range(1, 101)]\nexpect(analyse(log)['GET /x']['p95_ms'], 95, 'p95 of 1..100')\nexpect(analyse(log[:10])['GET /x']['p95_ms'], 10, 'p95 of 1..10')"
+      },
+      {
+       "name": "malformed lines are skipped",
+       "code": "log = ['', 'broken line', 't GET /x abc 5', 't GET /x 200 5ms', 't GET /x 404 5']\nexpect(analyse(log), {'GET /x': {'requests': 1, 'errors': 0, 'error_pct': 0.0, 'p95_ms': 5}}, 'log with bad lines')"
+      },
+      {
+       "name": "ids in the middle of a path, v2 stays",
+       "code": "expect(list(analyse(['t GET /v2/users/15/orders/9 200 5'])), ['GET /v2/users/{id}/orders/{id}'], 'endpoint name')"
+      },
+      {
+       "name": "works with a generator of lines",
+       "code": "expect(analyse(l for l in ['t GET /x 503 7', 't GET /x 200 7', 't GET /x 200 7'])['GET /x']['error_pct'], 33.3, 'error_pct')"
+      }
+     ],
+     "solution": "import math\nfrom collections import defaultdict\n\n\ndef endpoint(method, path):\n    parts = path.split(\"?\")[0].split(\"/\")\n    return method + \" \" + \"/\".join(\"{id}\" if part.isdigit() else part for part in parts)\n\n\ndef parse(lines):\n    for line in lines:\n        fields = line.split()\n        if len(fields) != 5:\n            continue\n        _, method, path, status, ms = fields\n        if status.isdigit() and ms.isdigit():\n            yield endpoint(method, path), int(status), int(ms)\n\n\ndef analyse(lines):\n    durations, errors = defaultdict(list), defaultdict(int)\n    for name, status, ms in parse(lines):\n        durations[name].append(ms)\n        errors[name] += status >= 500\n    report = {}\n    for name in sorted(durations, key=lambda n: (-len(durations[n]), n)):\n        values = sorted(durations[name])\n        n = len(values)\n        report[name] = {\n            \"requests\": n,\n            \"errors\": errors[name],\n            \"error_pct\": round(100 * errors[name] / n, 1),\n            \"p95_ms\": values[math.ceil(0.95 * n) - 1],\n        }\n    return report",
+     "explain": "`parse` yields clean tuples one by one and hides all the dirt; `analyse` only aggregates. Replacing ids is what turns a million different URLs into a dozen endpoints. Operations people look at the 95th percentile rather than the average, because an average hides the slow requests that customers complain about."
+    }
+   ]
+  }
+ ]
+}

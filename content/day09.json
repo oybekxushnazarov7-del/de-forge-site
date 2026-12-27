@@ -1,0 +1,608 @@
+{
+ "id": "d09",
+ "title": "Analytical patterns and pandas I",
+ "intro": "Streaks, sessions, cohorts, funnels: the patterns that make interviewers nod. In Python you start with pandas, and almost everything you know from SQL has a twin there.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: patterns that solve hard questions",
+   "cheat": "```\n-- Pivot by hand: one conditional aggregate per column\nSUM(CASE WHEN quarter_no = 1 THEN 1 ELSE 0 END) AS q1\n\n-- Islands: consecutive days get the same value of (day minus row number)\nDATEADD(DAY, -ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY d), d) AS grp\n\n-- Sessions / islands with an allowed gap: mark each start, then count the starts so far\nSUM(is_start) OVER (PARTITION BY customer_id ORDER BY t ROWS UNBOUNDED PRECEDING) AS session_no\n\n-- Recursive CTE\nWITH tree AS (\n    SELECT employee_id, manager_id, 1 AS level_no           -- anchor: where to begin\n    FROM hr.employees WHERE manager_id IS NULL\n    UNION ALL\n    SELECT e.employee_id, e.manager_id, t.level_no + 1       -- step: join to the rows found so far\n    FROM hr.employees AS e JOIN tree AS t ON t.employee_id = e.manager_id\n)\nSELECT * FROM tree OPTION (MAXRECURSION 200);               -- the default limit is 100\n\nPERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY price) OVER (PARTITION BY category_id)   -- median\n```\n\n- **Cohort:** a group of users who started in the same period. **Retention:** what share of them is still active N months later.\n- **Funnel:** how many users reach each step. Count distinct users per step, always starting from the same population.\n- For days in a row, use distinct days first. Two orders on one day would break the numbering.",
+   "tasks": [
+    {
+     "id": "d09-s01",
+     "type": "sql",
+     "title": "Quarters as columns",
+     "topic": "pivot with conditional aggregation",
+     "brief": "Turn rows into columns: orders per status and quarter.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "The board wants a cross table of the orders of **2025**:\n\n- `status`\n- `q1`, `q2`, `q3`, `q4`: number of orders placed in each quarter\n- `total`\n- sorted by `total` from high to low, then `status`",
+     "starter": "-- Your query",
+     "hints": [
+      "`DATEPART(QUARTER, order_date)` returns 1 to 4.",
+      "One `SUM(CASE ...)` per quarter."
+     ],
+     "solution": "SELECT status,\n       SUM(CASE WHEN DATEPART(QUARTER, order_date) = 1 THEN 1 ELSE 0 END) AS q1,\n       SUM(CASE WHEN DATEPART(QUARTER, order_date) = 2 THEN 1 ELSE 0 END) AS q2,\n       SUM(CASE WHEN DATEPART(QUARTER, order_date) = 3 THEN 1 ELSE 0 END) AS q3,\n       SUM(CASE WHEN DATEPART(QUARTER, order_date) = 4 THEN 1 ELSE 0 END) AS q4,\n       COUNT(*) AS total\nFROM market.orders\nWHERE order_date >= '20250101'\n  AND order_date <  '20260101'\nGROUP BY status\nORDER BY total DESC, status;",
+     "explain": "Each output column is an aggregate that only counts \"its\" rows. T-SQL also has a `PIVOT` operator, but the CASE version works in every database, allows a total column and is easier to change.",
+     "pg": "`COUNT(*) FILTER (WHERE EXTRACT(QUARTER FROM order_date) = 1) AS q1`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s02",
+     "type": "sql",
+     "title": "Days in a row",
+     "topic": "gaps and islands",
+     "brief": "Find streaks of consecutive ordering days.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "Marketing wants to reward customers with ordering **streaks**. Find all streaks of **at least 7 consecutive calendar days** on which a customer placed an order:\n\n- `customer_id`\n- `streak_start`, `streak_end`\n- `days`\n- longest streak first, then `streak_start`",
+     "starter": "-- Your query",
+     "hints": [
+      "Reduce to distinct days per customer first.",
+      "Write the date, the row number, and date minus row number side by side for one customer and look at them.",
+      "Group by `customer_id` and that difference."
+     ],
+     "solution": "WITH order_days AS (\n    SELECT DISTINCT customer_id, CAST(order_date AS DATE) AS d\n    FROM market.orders\n),\nmarked AS (\n    SELECT customer_id, d,\n           DATEADD(DAY, -ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY d), d) AS grp\n    FROM order_days\n)\nSELECT customer_id,\n       MIN(d) AS streak_start,\n       MAX(d) AS streak_end,\n       COUNT(*) AS days\nFROM marked\nGROUP BY customer_id, grp\nHAVING COUNT(*) >= 7\nORDER BY days DESC, streak_start;",
+     "explain": "Within a streak, the date and the row number both grow by one, so their difference stays the same. After a gap, the date jumps and the difference changes. That constant is the name of the island. It is the best-known \"hard\" SQL question, and it is only three small steps.",
+     "pg": "`d - ROW_NUMBER() OVER (...)::int` gives the group directly.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s03",
+     "type": "sql",
+     "title": "Active periods",
+     "topic": "islands with an allowed gap",
+     "brief": "Split a history into periods whenever there is a long pause.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "Customer **500** has 99 orders. Split them into **active periods**: a new period begins with the first order and whenever more than **21 days** passed since the previous order (`DATEDIFF(DAY, previous, current) > 21`).\n\n- `period_no`: 1, 2, 3 ...\n- `first_order`, `last_order` (as dates)\n- `orders`\n- sorted by `period_no`",
+     "starter": "-- Your query",
+     "hints": [
+      "Step 1: the previous order date with `LAG`.",
+      "Step 2: 1 when a new period starts, otherwise 0, and a running SUM over it.",
+      "Step 3: group by the running sum."
+     ],
+     "solution": "WITH x AS (\n    SELECT order_id, order_date,\n           LAG(order_date) OVER (ORDER BY order_date, order_id) AS prev_date\n    FROM market.orders\n    WHERE customer_id = 500\n),\ny AS (\n    SELECT order_id, order_date,\n           SUM(CASE WHEN prev_date IS NULL OR DATEDIFF(DAY, prev_date, order_date) > 21 THEN 1 ELSE 0 END)\n               OVER (ORDER BY order_date, order_id\n                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS period_no\n    FROM x\n)\nSELECT period_no,\n       CAST(MIN(order_date) AS DATE) AS first_order,\n       CAST(MAX(order_date) AS DATE) AS last_order,\n       COUNT(*) AS orders\nFROM y\nGROUP BY period_no\nORDER BY period_no;",
+     "explain": "This is the general form of gaps and islands: `LAG` to see the pause, a 1 for every start, a running sum of these ones as the group number. The same three steps turn clicks into sessions, sensor values into outages and logins into visits. You wrote the Python version on day 6.",
+     "pg": "Identical apart from the date difference.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s04",
+     "type": "sql",
+     "title": "From sign-up to second order",
+     "topic": "funnel analysis",
+     "brief": "Count how many customers reach each step.",
+     "minutes": 11,
+     "level": 3,
+     "ticket": "Take all customers who signed up in **2025** and build a funnel. Steps, each counted **within this population**:\n\n1. `signed up`\n2. `opened wallet`: has a wallet\n3. `first order`: at least 1 order (any status)\n4. `second order`: at least 2 orders\n\nThe steps are independent of each other: a customer without a wallet still counts in steps 3 and 4.\n\nReturn `step_no`, `step_name`, `customers` and `pct_of_signups` (1 decimal), sorted by `step_no`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Build a base with one row per customer and one column per fact.",
+      "Four small SELECTs with `UNION ALL` give one row per step.",
+      "The percentage needs the value of step 1 on every row."
+     ],
+     "solution": "WITH base AS (\n    SELECT c.customer_id,\n           CASE WHEN EXISTS (SELECT 1 FROM pay.wallets AS w WHERE w.customer_id = c.customer_id) THEN 1 ELSE 0 END AS has_wallet,\n           (SELECT COUNT(*) FROM market.orders AS o WHERE o.customer_id = c.customer_id) AS orders\n    FROM core.customers AS c\n    WHERE c.signup_date >= '20250101'\n      AND c.signup_date <  '20260101'\n),\nsteps AS (\n    SELECT 1 AS step_no, 'signed up' AS step_name, COUNT(*) AS customers FROM base\n    UNION ALL\n    SELECT 2, 'opened wallet', SUM(has_wallet) FROM base\n    UNION ALL\n    SELECT 3, 'first order', SUM(CASE WHEN orders >= 1 THEN 1 ELSE 0 END) FROM base\n    UNION ALL\n    SELECT 4, 'second order', SUM(CASE WHEN orders >= 2 THEN 1 ELSE 0 END) FROM base\n)\nSELECT step_no, step_name, customers,\n       CAST(ROUND(100.0 * customers / MAX(CASE WHEN step_no = 1 THEN customers END) OVER (), 1) AS DECIMAL(5,1)) AS pct_of_signups\nFROM steps\nORDER BY step_no;",
+     "explain": "One row per customer with flags first, then simple sums: that shape makes any funnel easy to check, because you can look at single customers in `base`. The last column divides by the value of step 1, picked out with a conditional window aggregate; `FIRST_VALUE(customers) OVER (ORDER BY step_no)` works too.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s05",
+     "type": "sql",
+     "title": "The org chart",
+     "topic": "recursive CTE",
+     "brief": "Walk down the reporting tree from one manager.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "Show everybody below **Feruza Umarova** (`employee_id = 3`), directly or indirectly. Only **current** employees (`termination_date IS NULL`):\n\n- `employee_id`, `full_name`, `job_title`\n- `level_no`: 1 for direct reports, 2 for their reports, and so on\n- sorted by `level_no`, then `employee_id`\n\nShe herself is not in the result.",
+     "starter": "-- Your query",
+     "hints": [
+      "Anchor: employees whose `manager_id` is 3, with level 1.",
+      "Step: employees whose `manager_id` is an `employee_id` found so far, with level + 1.",
+      "`UNION ALL` between the two parts."
+     ],
+     "solution": "WITH reports AS (\n    SELECT employee_id, full_name, job_title, 1 AS level_no\n    FROM hr.employees\n    WHERE manager_id = 3\n      AND termination_date IS NULL\n    UNION ALL\n    SELECT e.employee_id, e.full_name, e.job_title, r.level_no + 1\n    FROM hr.employees AS e\n    JOIN reports AS r ON r.employee_id = e.manager_id\n    WHERE e.termination_date IS NULL\n)\nSELECT employee_id, full_name, job_title, level_no\nFROM reports\nORDER BY level_no, employee_id;",
+     "explain": "The first SELECT (the anchor) finds the direct reports. The second one joins the table to the rows found in the previous round, again and again, until a round finds nothing new. Trees of unknown depth, such as org charts, category trees and bills of material, cannot be solved with a fixed number of joins.",
+     "pg": "The same, but PostgreSQL requires the keyword: `WITH RECURSIVE reports AS (...)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s06",
+     "type": "sql",
+     "title": "Typical basket, not average basket",
+     "topic": "median with PERCENTILE_CONT",
+     "brief": "Median and mean of order totals per region.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "One huge order distorts an average. For **delivered** orders placed in **2026**, compare mean and **median** of the order total per delivery region, for the regions 1 to 5:\n\n- `delivery_region_id`\n- `orders`\n- `avg_total` and `median_total`, both rounded to whole numbers\n- sorted by `delivery_region_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Calculate the total per order first.",
+      "`PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total) OVER (PARTITION BY delivery_region_id)`",
+      "Then group by region; the median is the same on all rows of a region."
+     ],
+     "solution": "WITH totals AS (\n    SELECT o.order_id, o.delivery_region_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20260101'\n      AND o.delivery_region_id BETWEEN 1 AND 5\n    GROUP BY o.order_id, o.delivery_region_id\n),\nwith_median AS (\n    SELECT delivery_region_id, total,\n           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total) OVER (PARTITION BY delivery_region_id) AS median_total\n    FROM totals\n)\nSELECT delivery_region_id,\n       COUNT(*) AS orders,\n       CAST(ROUND(AVG(total), 0) AS DECIMAL(18,0)) AS avg_total,\n       CAST(ROUND(MAX(median_total), 0) AS DECIMAL(18,0)) AS median_total\nFROM with_median\nGROUP BY delivery_region_id\nORDER BY delivery_region_id;",
+     "explain": "The median is the value in the middle: half of the orders are smaller. In SQL Server `PERCENTILE_CONT` is a window function only, so it repeats the median on every row and you pick it up with `MAX` in the next step. When the mean is far above the median, a few very large orders pull it up.",
+     "pg": "In PostgreSQL it is a normal aggregate: `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total)` with GROUP BY.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Pauses across strangers",
+     "topic": "missing PARTITION BY",
+     "brief": "Fix a LAG that compares different customers.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "For the customers **340**, **387** and **500**, the report should show the **longest pause** in days between two consecutive orders of the **same** customer. The numbers are far too small. Fix the query.\n\nColumns: `customer_id`, `longest_pause`, sorted by `customer_id`.",
+     "starter": "WITH x AS (\n    SELECT customer_id,\n           DATEDIFF(DAY,\n                    LAG(order_date) OVER (ORDER BY order_date, order_id),\n                    order_date) AS pause\n    FROM market.orders\n    WHERE customer_id IN (340, 387, 500)\n)\nSELECT customer_id, MAX(pause) AS longest_pause\nFROM x\nGROUP BY customer_id\nORDER BY customer_id;",
+     "hints": [
+      "Whose order is the \"previous\" one in this query?",
+      "Add `PARTITION BY customer_id` to the window."
+     ],
+     "solution": "WITH x AS (\n    SELECT customer_id,\n           DATEDIFF(DAY,\n                    LAG(order_date) OVER (PARTITION BY customer_id ORDER BY order_date, order_id),\n                    order_date) AS pause\n    FROM market.orders\n    WHERE customer_id IN (340, 387, 500)\n)\nSELECT customer_id, MAX(pause) AS longest_pause\nFROM x\nGROUP BY customer_id\nORDER BY customer_id;",
+     "explain": "Without `PARTITION BY`, `LAG` looks at the previous row of the **whole** result, usually another customer's order. The query runs, the numbers look plausible, and nobody notices. Whenever you see a window function on data of several customers, accounts or devices, check the partition first.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Follow the recursion",
+     "topic": "recursive CTE, islands",
+     "minutes": 4,
+     "ticket": "```\nWITH n AS (\n    SELECT 1 AS i, 1 AS total\n    UNION ALL\n    SELECT i + 1, total + i + 1\n    FROM n\n    WHERE i < 4\n)\nSELECT MAX(total) AS answer FROM n;\n```",
+     "questions": [
+      {
+       "prompt": "What is `answer`?",
+       "type": "value",
+       "accept": [
+        "10"
+       ],
+       "explain": "The rows are (1, 1), (2, 3), (3, 6), (4, 10). The step stops when `i < 4` is false for the last row."
+      },
+      {
+       "prompt": "You forget the `WHERE i < 4`. What does SQL Server do?",
+       "type": "choice",
+       "options": [
+        "It stops with an error after 100 rounds",
+        "It runs forever",
+        "It returns only the first row"
+       ],
+       "answer": 0,
+       "explain": "The default limit is 100 levels. `OPTION (MAXRECURSION n)` changes it, and 0 removes it, which turns a small mistake into a runaway query."
+      },
+      {
+       "prompt": "A customer ordered on 3, 4, 5, 8 and 9 June. How many islands of consecutive days are there?",
+       "type": "value",
+       "accept": [
+        "2"
+       ],
+       "explain": "3 to 5 June and 8 to 9 June."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: pandas basics",
+   "cheat": "```\nimport pandas as pd\ndf = pd.read_csv(\"orders.csv\")\ndf.head()   df.info()   df[\"status\"].value_counts()   df.isna().sum()\n\ndf[df[\"amount\"] > 100]                                       # filter rows\ndf[(df[\"a\"] > 1) & (df[\"b\"] == \"x\")]                         # & and |, with brackets\ndf.loc[df[\"amount\"] > 100, \"size\"] = \"big\"                   # change some rows\ndf = df.assign(total=df[\"qty\"] * df[\"price\"])                # new column, returns a new frame\n\ndf.groupby(\"region\", as_index=False).agg(orders=(\"id\", \"count\"), revenue=(\"total\", \"sum\"))\ndf.merge(customers, on=\"customer_id\", how=\"left\")            # like a SQL join\ndf.sort_values([\"region\", \"revenue\"], ascending=[True, False])\ndf.groupby(\"region\").head(2)                                 # top 2 per group after sorting\ndf.pivot_table(index=\"region\", columns=\"status\", values=\"id\", aggfunc=\"count\", fill_value=0)\n```\n\n- Work with whole columns, not with loops over rows.\n- Missing values are `NaN`. `sum`, `mean` and `count` skip them; comparisons with `NaN` are false; test with `isna()`.\n- Most methods return a **new** DataFrame. Assign the result, or nothing happens.\n- `df[mask][\"col\"] = 1` changes a temporary copy, not `df`. Use `df.loc[mask, \"col\"] = 1`.",
+   "tasks": [
+    {
+     "id": "d09-p01",
+     "type": "python",
+     "title": "First steps with a DataFrame",
+     "topic": "filter, new column, select",
+     "brief": "Filter rows and add a calculated column.",
+     "minutes": 7,
+     "level": 1,
+     "ticket": "From now on you meet **pandas**, the table tool of Python. The first run takes a few seconds, because the site loads the library.\n\nWrite `big_orders(df, limit)`. The frame has the columns `order_id`, `region`, `status`, `qty`, `price`. Return a new DataFrame with\n\n- only rows with status `delivered` and `total >= limit`, where `total = qty * price`\n- the columns `order_id`, `region`, `total`, in this order\n- sorted by `total` from high to low, then `order_id`\n\nThe input frame must not change.",
+     "starter": "import pandas as pd\n\n\ndef big_orders(df, limit):\n    pass",
+     "hints": [
+      "`df.assign(total=df['qty'] * df['price'])` adds a column without changing `df`.",
+      "`out[(cond1) & (cond2)]` filters rows.",
+      "Double square brackets select several columns."
+     ],
+     "tests": [
+      {
+       "name": "filter, columns, order",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nexpect(big_orders(df, 100).to_dict('records'), [{'order_id': 1, 'region': 'Tashkent', 'total': 200.0}, {'order_id': 3, 'region': 'Tashkent', 'total': 100.0}], 'big_orders(df, 100)')"
+      },
+      {
+       "name": "column order",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nexpect(list(big_orders(df, 0).columns), ['order_id', 'region', 'total'], 'columns')"
+      },
+      {
+       "name": "the input is unchanged",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nbig_orders(df, 0)\nexpect(list(df.columns), ['order_id', 'region', 'status', 'qty', 'price'], 'columns of the input')"
+      },
+      {
+       "name": "nothing found",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nexpect(len(big_orders(df, 10**6)), 0, 'number of rows')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef big_orders(df, limit):\n    out = df.assign(total=df[\"qty\"] * df[\"price\"])\n    out = out[(out[\"status\"] == \"delivered\") & (out[\"total\"] >= limit)]\n    return out.sort_values([\"total\", \"order_id\"], ascending=[False, True])[[\"order_id\", \"region\", \"total\"]]",
+     "explain": "`df[\"qty\"] * df[\"price\"]` multiplies whole columns at once. A condition in square brackets keeps the rows where it is true; combine conditions with `&` and put each one in brackets. `assign` returns a new frame, so the caller's data stays as it was. In SQL terms: SELECT, WHERE, ORDER BY.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p02",
+     "type": "python",
+     "title": "GROUP BY in pandas",
+     "topic": "groupby with named aggregation",
+     "brief": "Summarise orders per region.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `region_summary(df)` with the same input columns as before. Return one row per `region`:\n\n- `region`\n- `orders`: number of rows\n- `delivered`: number of rows with status `delivered`\n- `revenue`: sum of `qty * price` of all rows\n- sorted by `revenue` from high to low, then `region`; the index must be 0, 1, 2 ...",
+     "starter": "import pandas as pd\n\n\ndef region_summary(df):\n    pass",
+     "hints": [
+      "Prepare helper columns first with `assign`.",
+      "`.groupby('region', as_index=False).agg(orders=('order_id', 'count'), ...)`"
+     ],
+     "tests": [
+      {
+       "name": "summary",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nexpect(region_summary(df).to_dict('records'), [{'region': 'Tashkent', 'orders': 2, 'delivered': 2, 'revenue': 300.0}, {'region': 'Bukhara', 'orders': 1, 'delivered': 0, 'revenue': 50.0}, {'region': 'Navoi', 'orders': 1, 'delivered': 0, 'revenue': 30.0}], 'region_summary(df)')"
+      },
+      {
+       "name": "clean index",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['Tashkent', 'Bukhara', 'Tashkent', 'Navoi'], 'status': ['delivered', 'cancelled', 'delivered', 'shipped'], 'qty': [2, 1, 5, 3], 'price': [100.0, 50.0, 20.0, 10.0]})\nexpect(list(region_summary(df).index), [0, 1, 2], 'index')"
+      },
+      {
+       "name": "tie by name",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2], 'region': ['B', 'A'], 'status': ['shipped', 'shipped'], 'qty': [1, 1], 'price': [5.0, 5.0]})\nexpect(list(region_summary(df)['region']), ['A', 'B'], 'order of the regions')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef region_summary(df):\n    work = df.assign(total=df[\"qty\"] * df[\"price\"], is_delivered=df[\"status\"] == \"delivered\")\n    summary = work.groupby(\"region\", as_index=False).agg(\n        orders=(\"order_id\", \"count\"),\n        delivered=(\"is_delivered\", \"sum\"),\n        revenue=(\"total\", \"sum\"),\n    )\n    return summary.sort_values([\"revenue\", \"region\"], ascending=[False, True]).reset_index(drop=True)",
+     "explain": "Named aggregation reads like SQL: new name = (column, function). The sum of a True/False column counts the True values, the pandas twin of `SUM(CASE WHEN ... THEN 1 ELSE 0 END)`. `reset_index(drop=True)` renumbers the rows after sorting.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p03",
+     "type": "python",
+     "title": "Join two frames",
+     "topic": "merge, missing partners",
+     "brief": "Attach customers to orders and keep the strays.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `add_customers(orders, customers)`:\n\n- `orders` has `order_id`, `customer_id`, `amount`; `customers` has `customer_id`, `name`, `city`\n- keep **all** orders, in their original order\n- unknown customers get the name `unknown` and the city `unknown`\n- if `customers` contains the same `customer_id` twice, raise an error instead of multiplying the orders (`merge` can check that for you)",
+     "starter": "import pandas as pd\n\n\ndef add_customers(orders, customers):\n    pass",
+     "hints": [
+      "`orders.merge(customers, on=..., how=...)`",
+      "`validate='many_to_one'` checks the right side for duplicates.",
+      "`fillna` accepts a dict with one value per column."
+     ],
+     "tests": [
+      {
+       "name": "all orders stay",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1, 2, 3], 'customer_id': [7, 9, 7], 'amount': [10, 20, 30]})\nc = pd.DataFrame({'customer_id': [7, 8], 'name': ['Aziz', 'Lola'], 'city': ['Navoi', 'Khiva']})\nexpect(add_customers(o, c).to_dict('records'), [{'order_id': 1, 'customer_id': 7, 'amount': 10, 'name': 'Aziz', 'city': 'Navoi'}, {'order_id': 2, 'customer_id': 9, 'amount': 20, 'name': 'unknown', 'city': 'unknown'}, {'order_id': 3, 'customer_id': 7, 'amount': 30, 'name': 'Aziz', 'city': 'Navoi'}], 'add_customers(orders, customers)')"
+      },
+      {
+       "name": "duplicate customers raise an error",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1], 'customer_id': [7], 'amount': [10]})\nc = pd.DataFrame({'customer_id': [7, 7], 'name': ['a', 'b'], 'city': ['x', 'y']})\ntry:\n    add_customers(o, c)\nexcept Exception:\n    pass\nelse:\n    raise AssertionError('the duplicate customer 7 went unnoticed')"
+      },
+      {
+       "name": "ids stay whole numbers",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1], 'customer_id': [5], 'amount': [10]})\nc = pd.DataFrame({'customer_id': [7], 'name': ['a'], 'city': ['x']})\nr = add_customers(o, c)\nexpect(str(r['customer_id'].dtype), 'int64', 'dtype of customer_id')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef add_customers(orders, customers):\n    merged = orders.merge(customers, on=\"customer_id\", how=\"left\", validate=\"many_to_one\")\n    return merged.fillna({\"name\": \"unknown\", \"city\": \"unknown\"})",
+     "explain": "`how=\"left\"` is the LEFT JOIN; the default is an inner join that silently drops orders. `validate=\"many_to_one\"` raises an error when the right side has duplicate keys, which protects you from the fan-out you met on day 3. Use it in every pipeline.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p04",
+     "type": "python",
+     "title": "Best products per category",
+     "topic": "sort_values, groupby.head, rank",
+     "brief": "Top N per group without a window function.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `top_products(df, n)`. The frame has `category`, `product`, `revenue`. Return for each category the `n` products with the highest revenue:\n\n- the columns `category`, `place`, `product`, `revenue`; `place` counts 1, 2, 3 ... inside the category\n- ties: alphabetically first product first\n- sorted by `category`, then `place`, with a clean index",
+     "starter": "import pandas as pd\n\n\ndef top_products(df, n):\n    pass",
+     "hints": [
+      "Sort by category, revenue (descending) and product.",
+      "`groupby('category').cumcount() + 1` is the row number inside the group."
+     ],
+     "tests": [
+      {
+       "name": "two per category",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['b', 'a', 'a', 'b', 'a'], 'product': ['p1', 'p2', 'p3', 'p4', 'p5'], 'revenue': [5, 10, 30, 7, 20]})\nexpect(top_products(df, 2).to_dict('records'), [{'category': 'a', 'place': 1, 'product': 'p3', 'revenue': 30}, {'category': 'a', 'place': 2, 'product': 'p5', 'revenue': 20}, {'category': 'b', 'place': 1, 'product': 'p4', 'revenue': 7}, {'category': 'b', 'place': 2, 'product': 'p1', 'revenue': 5}], 'top_products(df, 2)')"
+      },
+      {
+       "name": "ties by name",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['a', 'a'], 'product': ['z', 'k'], 'revenue': [5, 5]})\nexpect(list(top_products(df, 1)['product']), ['k'], 'the winner of a tie')"
+      },
+      {
+       "name": "index and column order",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['b', 'a'], 'product': ['x', 'y'], 'revenue': [1, 2]})\nr = top_products(df, 3)\nexpect((list(r.index), list(r.columns)), ([0, 1], ['category', 'place', 'product', 'revenue']), '(index, columns)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef top_products(df, n):\n    ranked = df.sort_values([\"category\", \"revenue\", \"product\"], ascending=[True, False, True])\n    ranked = ranked.assign(place=ranked.groupby(\"category\").cumcount() + 1)\n    ranked = ranked[ranked[\"place\"] <= n]\n    return ranked[[\"category\", \"place\", \"product\", \"revenue\"]].reset_index(drop=True)",
+     "explain": "Sort, number, filter: the same three steps as `ROW_NUMBER` in SQL. `cumcount()` counts the rows inside each group from 0. If you do not need the number, `groupby(\"category\").head(n)` after sorting is enough.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p05",
+     "type": "python",
+     "title": "Monthly revenue from a file",
+     "topic": "read_csv, dates, grouping by month",
+     "brief": "Read a CSV and total it by month.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "`sales.csv` has the columns `sale_date` (like `2026-01-31`), `amount` and `channel`. Write `monthly_revenue(path)` that returns a DataFrame:\n\n- `month`: text such as `2026-01`\n- `revenue`: sum of `amount`; empty amounts count as 0\n- `growth_pct`: change against the previous row in percent, rounded to 1 decimal; missing for the first month\n- sorted by `month`, with a clean index",
+     "starter": "import pandas as pd\n\n\ndef monthly_revenue(path):\n    pass",
+     "hints": [
+      "`pd.read_csv(path, parse_dates=['sale_date'])`",
+      "`df['sale_date'].dt.strftime('%Y-%m')` makes the month text.",
+      "`Series.pct_change()` gives the relative change."
+     ],
+     "tests": [
+      {
+       "name": "months and revenue",
+       "code": "r = monthly_revenue('sales.csv')\nexpect(r[['month', 'revenue']].to_dict('records'), [{'month': '2025-12', 'revenue': 50.0}, {'month': '2026-01', 'revenue': 200.0}, {'month': '2026-02', 'revenue': 150.0}], 'month and revenue')"
+      },
+      {
+       "name": "growth",
+       "code": "r = monthly_revenue('sales.csv')\nimport pandas as pd\nexpect([None if pd.isna(x) else float(x) for x in r['growth_pct']], [None, 300.0, -25.0], 'growth_pct')"
+      },
+      {
+       "name": "month is text",
+       "code": "r = monthly_revenue('sales.csv')\nexpect(type(r['month'].iloc[0]).__name__, 'str', 'type of a month value')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef monthly_revenue(path):\n    df = pd.read_csv(path, parse_dates=[\"sale_date\"])\n    df[\"month\"] = df[\"sale_date\"].dt.strftime(\"%Y-%m\")\n    out = df.groupby(\"month\", as_index=False).agg(revenue=(\"amount\", \"sum\"))\n    out[\"growth_pct\"] = (out[\"revenue\"].pct_change() * 100).round(1)\n    return out",
+     "explain": "`parse_dates` turns the text into real dates, and `.dt` opens the date functions for a whole column. `sum` skips missing values. `pct_change` compares each row with the one before, like `LAG`. As in SQL, a month without any sales would be missing from the result.",
+     "files": {
+      "sales.csv": "sale_date,amount,channel\n2026-01-05,120,web\n2026-01-31,80,app\n2025-12-30,50,web\n2026-02-10,,web\n2026-02-11,150,app"
+     },
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p06",
+     "type": "python",
+     "kind": "fix",
+     "title": "The discount that never arrived",
+     "topic": "chained assignment, loc",
+     "brief": "Fix an assignment that changes a copy.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "`apply_discount` should set `discount` to `pct` for all rows of one category and return the changed frame. It runs, pandas prints a warning, and the discounts stay at 0.\n\nFix it. The frame passed in by the caller must **not** change.",
+     "starter": "import pandas as pd\n\n\ndef apply_discount(df, category, pct):\n    df[df[\"category\"] == category][\"discount\"] = pct\n    return df",
+     "hints": [
+      "How many objects are involved in `df[mask]['discount'] = pct`?",
+      "`out.loc[mask, 'discount'] = pct`",
+      "Work on `df.copy()`."
+     ],
+     "tests": [
+      {
+       "name": "discount is set",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['tea', 'audio', 'tea'], 'discount': [0, 0, 0]})\nexpect(list(apply_discount(df, 'tea', 10)['discount']), [10, 0, 10], 'discount column')"
+      },
+      {
+       "name": "the caller's frame is untouched",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['tea'], 'discount': [0]})\napply_discount(df, 'tea', 10)\nexpect(list(df['discount']), [0], 'discount in the original frame')"
+      },
+      {
+       "name": "unknown category",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'category': ['tea'], 'discount': [5]})\nexpect(list(apply_discount(df, 'xyz', 10)['discount']), [5], 'discount column')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef apply_discount(df, category, pct):\n    out = df.copy()\n    out.loc[out[\"category\"] == category, \"discount\"] = pct\n    return out",
+     "explain": "`df[mask]` creates a new object, and `[\"discount\"] = pct` then changes that temporary object, which is thrown away. `loc[rows, column]` does the selection and the assignment in one step on the real frame. Copy first when the input belongs to somebody else.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-p07",
+     "type": "python",
+     "title": "Cross table",
+     "topic": "pivot_table",
+     "brief": "Statuses as columns, regions as rows.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Write `status_matrix(df, statuses)`. The frame has `order_id`, `region`, `status`. Return a frame with one row per region (sorted) and one column for **each** name in `statuses`, in that order, holding the number of orders.\n\n- missing combinations are 0, also for a status that never appears in the data\n- `region` is an ordinary column, and all counts are whole numbers",
+     "starter": "import pandas as pd\n\n\ndef status_matrix(df, statuses):\n    pass",
+     "hints": [
+      "`df.pivot_table(index=..., columns=..., values=..., aggfunc='count', fill_value=0)`",
+      "`reindex(columns=statuses, fill_value=0)` adds missing columns.",
+      "`reset_index()` turns the region back into a column."
+     ],
+     "tests": [
+      {
+       "name": "matrix",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2, 3, 4], 'region': ['T', 'B', 'T', 'T'], 'status': ['delivered', 'shipped', 'delivered', 'shipped']})\nexpect(status_matrix(df, ['delivered', 'shipped', 'returned']).to_dict('records'), [{'region': 'B', 'delivered': 0, 'shipped': 1, 'returned': 0}, {'region': 'T', 'delivered': 2, 'shipped': 1, 'returned': 0}], 'status_matrix(df, statuses)')"
+      },
+      {
+       "name": "column order follows the list",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1], 'region': ['T'], 'status': ['a']})\nexpect(list(status_matrix(df, ['z', 'a']).columns), ['region', 'z', 'a'], 'columns')"
+      },
+      {
+       "name": "whole numbers",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'order_id': [1, 2], 'region': ['T', 'B'], 'status': ['a', 'b']})\nr = status_matrix(df, ['a', 'b'])\nexpect([str(r[c].dtype)[:3] for c in ('a', 'b')], ['int', 'int'], 'types of the counts')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef status_matrix(df, statuses):\n    matrix = df.pivot_table(index=\"region\", columns=\"status\", values=\"order_id\", aggfunc=\"count\", fill_value=0)\n    matrix = matrix.reindex(columns=statuses, fill_value=0).astype(int)\n    matrix.columns.name = None\n    return matrix.reset_index()",
+     "explain": "`pivot_table` does what the CASE columns did in SQL, but it only knows the values that occur. `reindex(columns=...)` forces the wanted list and order, so tomorrow's report has the same columns as today's, even if no order was returned.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d09-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Missing values",
+     "topic": "NaN behaviour",
+     "minutes": 3,
+     "ticket": "```python\nimport pandas as pd\ns = pd.Series([1, None, 3])\nprint(s.sum(), s.count(), s.mean(), len(s))\n```",
+     "questions": [
+      {
+       "prompt": "Type the exact output.",
+       "type": "value",
+       "accept": [
+        "4.0 2 2.0 3"
+       ],
+       "explain": "`sum`, `count` and `mean` ignore missing values; `len` counts all rows. `mean` is 4 / 2, just like `AVG` in SQL. The numbers are floats because `NaN` is a float."
+      },
+      {
+       "prompt": "`df[df[\"cost\"] == None]` returns no rows although costs are missing. What is right?",
+       "type": "choice",
+       "options": [
+        "df[df[\"cost\"].isna()]",
+        "df[df[\"cost\"] == \"NaN\"]",
+        "df[df[\"cost\"] is None]"
+       ],
+       "answer": 0,
+       "explain": "A comparison with a missing value is never true, exactly like `= NULL` in SQL. `isna()` is the `IS NULL` of pandas."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d09-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "How do you find consecutive days (a streak) in SQL?",
+       "a": "It is the gaps-and-islands problem. I take the distinct days per user, number them with `ROW_NUMBER` ordered by day, and subtract the number from the date. Within a streak both grow by one, so the difference is constant and works as a group key. Then `GROUP BY user, difference` gives start, end and length.\n\nIf gaps are allowed, I mark each start with `LAG` and take a running sum of the marks.",
+       "topic": "patterns"
+      },
+      {
+       "q": "What is a recursive CTE, and when have you used one?",
+       "a": "A CTE that refers to itself. It has an anchor query and a recursive part, joined by `UNION ALL`; the recursive part runs on the rows of the previous round until it returns nothing.\n\nTypical uses are hierarchies of unknown depth: an org chart, a category tree, a bill of materials. SQL Server stops after 100 levels by default, which protects against endless loops; `OPTION (MAXRECURSION n)` changes that.",
+       "topic": "cte"
+      },
+      {
+       "q": "What would you do in SQL, and what in pandas?",
+       "a": "I filter, join and aggregate in the database, because the data is already there, the engine is optimised for it, and only the small result travels over the network. pandas holds everything in the memory of one machine.\n\npandas is good for data that comes from files or APIs, for quick exploration, for steps that are awkward in SQL, and for the last mile before a chart or an export.",
+       "topic": "pandas"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d09-b01",
+     "type": "sql",
+     "title": "Cohort retention",
+     "topic": "cohorts, date difference in months, pivot",
+     "brief": "How many customers of each sign-up month are still ordering?",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "The most requested chart in product analytics. For customers who signed up between **January and June 2025**, one row per sign-up month:\n\n- `cohort`: first day of the sign-up month\n- `customers`: size of the cohort\n- `m0`, `m1`, `m2`, `m3`: number of **different** customers of the cohort who placed an order (any status) in the sign-up month itself, and 1, 2 and 3 calendar months later\n- sorted by `cohort`\n\nCustomers without any order count in `customers`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Step 1: customers with their cohort month.",
+      "Step 2: distinct pairs of customer and month offset (`DATEDIFF(MONTH, cohort, order_date)`).",
+      "Step 3: LEFT JOIN and one conditional COUNT per offset."
+     ],
+     "solution": "WITH cohort_customers AS (\n    SELECT customer_id,\n           DATEFROMPARTS(YEAR(signup_date), MONTH(signup_date), 1) AS cohort\n    FROM core.customers\n    WHERE signup_date >= '20250101'\n      AND signup_date <  '20250701'\n),\nactivity AS (\n    SELECT DISTINCT c.customer_id,\n           DATEDIFF(MONTH, c.cohort, o.order_date) AS month_offset\n    FROM cohort_customers AS c\n    JOIN market.orders AS o ON o.customer_id = c.customer_id\n)\nSELECT c.cohort,\n       COUNT(DISTINCT c.customer_id) AS customers,\n       COUNT(CASE WHEN a.month_offset = 0 THEN 1 END) AS m0,\n       COUNT(CASE WHEN a.month_offset = 1 THEN 1 END) AS m1,\n       COUNT(CASE WHEN a.month_offset = 2 THEN 1 END) AS m2,\n       COUNT(CASE WHEN a.month_offset = 3 THEN 1 END) AS m3\nFROM cohort_customers AS c\nLEFT JOIN activity AS a ON a.customer_id = c.customer_id\nGROUP BY c.cohort\nORDER BY c.cohort;",
+     "explain": "`DATEDIFF(MONTH, ...)` counts month boundaries, which is exactly what calendar months mean; here the often criticised behaviour is right. `activity` holds each customer at most once per month, so a plain COUNT is enough for the columns. The LEFT JOIN keeps customers who never ordered in the cohort size.",
+     "pg": "`date_trunc('month', signup_date)` for the cohort; the offset is computed from the year and month parts of `age(...)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d09-b02",
+     "type": "python",
+     "title": "Sales report from three tables",
+     "topic": "merge, groupby, share per group",
+     "brief": "Combine frames into a management report.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Write `category_report(orders, items, products)`:\n\n- `orders`: `order_id`, `order_date` (text `YYYY-MM-DD`), `status`\n- `items`: `order_id`, `product_id`, `qty`, `price`\n- `products`: `product_id`, `category`\n\nUse only **delivered** orders. Items whose product is unknown belong to the category `other`. Return one row per `month` (text `2026-01`) and `category`:\n\n- `month`, `category`\n- `orders`: number of **different** orders\n- `revenue`: sum of `qty * price`\n- `share_pct`: share of the category in the revenue of its month, rounded to 1 decimal\n- sorted by `month`, then `revenue` from high to low, then `category`, with a clean index",
+     "starter": "import pandas as pd\n\n\ndef category_report(orders, items, products):\n    pass",
+     "hints": [
+      "Filter the orders first, then merge items, orders and products.",
+      "`agg(orders=('order_id', 'nunique'), revenue=('revenue', 'sum'))`",
+      "`report.groupby('month')['revenue'].transform('sum')` gives the month total on every row."
+     ],
+     "tests": [
+      {
+       "name": "one month",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1, 2, 3], 'order_date': ['2026-01-05', '2026-01-20', '2026-01-21'], 'status': ['delivered', 'delivered', 'cancelled']})\ni = pd.DataFrame({'order_id': [1, 1, 2, 3], 'product_id': [10, 11, 10, 10], 'qty': [1, 2, 3, 100], 'price': [100, 50, 100, 100]})\np = pd.DataFrame({'product_id': [10, 11], 'category': ['audio', 'tea']})\nexpect(category_report(o, i, p).to_dict('records'), [{'month': '2026-01', 'category': 'audio', 'orders': 2, 'revenue': 400, 'share_pct': 80.0}, {'month': '2026-01', 'category': 'tea', 'orders': 1, 'revenue': 100, 'share_pct': 20.0}], 'category_report(...)')"
+      },
+      {
+       "name": "an order with two items of one category counts once",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1], 'order_date': ['2026-01-05'], 'status': ['delivered']})\ni = pd.DataFrame({'order_id': [1, 1], 'product_id': [10, 12], 'qty': [1, 1], 'price': [5, 5]})\np = pd.DataFrame({'product_id': [10, 12], 'category': ['tea', 'tea']})\nexpect(int(category_report(o, i, p)['orders'].iloc[0]), 1, 'orders')"
+      },
+      {
+       "name": "unknown products and two months",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1, 2], 'order_date': ['2026-02-01', '2025-12-31'], 'status': ['delivered', 'delivered']})\ni = pd.DataFrame({'order_id': [1, 1, 2], 'product_id': [99, 10, 10], 'qty': [1, 1, 1], 'price': [30, 10, 7]})\np = pd.DataFrame({'product_id': [10], 'category': ['tea']})\nr = category_report(o, i, p)\nexpect([(a, b, float(c)) for a, b, c in zip(r['month'], r['category'], r['share_pct'])], [('2025-12', 'tea', 100.0), ('2026-02', 'other', 75.0), ('2026-02', 'tea', 25.0)], '(month, category, share)')"
+      },
+      {
+       "name": "columns and index",
+       "code": "import pandas as pd\no = pd.DataFrame({'order_id': [1], 'order_date': ['2026-01-05'], 'status': ['delivered']})\ni = pd.DataFrame({'order_id': [1], 'product_id': [10], 'qty': [1], 'price': [5]})\np = pd.DataFrame({'product_id': [10], 'category': ['tea']})\nr = category_report(o, i, p)\nexpect((list(r.columns), list(r.index)), (['month', 'category', 'orders', 'revenue', 'share_pct'], [0]), '(columns, index)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef category_report(orders, items, products):\n    delivered = orders[orders[\"status\"] == \"delivered\"]\n    lines = (\n        items.merge(delivered, on=\"order_id\", how=\"inner\", validate=\"many_to_one\")\n        .merge(products, on=\"product_id\", how=\"left\", validate=\"many_to_one\")\n    )\n    lines[\"category\"] = lines[\"category\"].fillna(\"other\")\n    lines[\"month\"] = lines[\"order_date\"].str[:7]\n    lines[\"revenue\"] = lines[\"qty\"] * lines[\"price\"]\n    report = lines.groupby([\"month\", \"category\"], as_index=False).agg(\n        orders=(\"order_id\", \"nunique\"),\n        revenue=(\"revenue\", \"sum\"),\n    )\n    month_total = report.groupby(\"month\")[\"revenue\"].transform(\"sum\")\n    report[\"share_pct\"] = (100 * report[\"revenue\"] / month_total).round(1)\n    return report.sort_values([\"month\", \"revenue\", \"category\"], ascending=[True, False, True]).reset_index(drop=True)",
+     "explain": "`nunique` is `COUNT(DISTINCT ...)`. `transform(\"sum\")` returns a value for **every row** instead of one per group: the pandas version of `SUM(...) OVER (PARTITION BY month)`. The inner merge with the delivered orders filters the items at the same time.",
+     "packages": [
+      "pandas"
+     ]
+    }
+   ]
+  }
+ ]
+}

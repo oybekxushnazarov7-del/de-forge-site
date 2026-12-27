@@ -92,7 +92,7 @@
       } catch (e) { set("db", "bad", DF.bridge.explain(e)); }
     }
     async function buildDb(ask) {
-      if (ask && !confirm("Rebuild DEForge? The database is dropped and loaded again. Your solutions are not stored there, so nothing is lost.")) return;
+      if (ask && !confirm("Rebuild DEForge? The database is dropped and loaded again. Your solutions on this site are safe. Tables you created yourself in the schema lab are removed; run your project scripts again if you need them.")) return;
       const bar = h("div", { class: "meter wide" }, h("i", { style: { width: "0%" } }));
       const msg = h("p", null, "Starting...");
       rows.db.state.className = "state run";
@@ -139,7 +139,7 @@
             const r = await DF.sql.check(t, t.solution);
             ok = r.passed;
             if (!ok) note = r.error ? (r.error.number ? "[" + r.error.number + "] " : "") + r.error.message : r.cmp.problems.join(" ");
-            else if (!(t.check && t.check.allowEmpty) && DF.sql.lastSet(r.ref).rows.length === 0) { ok = false; note = "The reference solution returned no rows."; }
+            else if (!(t.check && t.check.allowEmpty) && r.refSet.rows.length === 0) { ok = false; note = "The reference solution returned no rows."; }
           }
         } catch (e) { note = DF.bridge.explain(e); if (e.bridgeDown) { fails.push(t.id + ": " + note); table.appendChild(h("div", { class: "vrow bad" }, t.id, h("span", null, note))); break; } }
         const ms = Date.now() - t0;
@@ -246,6 +246,7 @@
         class: "btn danger", onclick: () => {
           if (!confirm("Reset ALL progress? This cannot be undone.")) return;
           P.resetTasks(C.allTasks);
+          S.clear(C.days.map((d) => "__exam_" + d.id));
           S.setSettings({ start: null });
           DF.toast("All progress reset", "ok");
           DF.go("#/");

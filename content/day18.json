@@ -1,0 +1,537 @@
+{
+ "id": "d18",
+ "title": "Warehouse modelling",
+ "intro": "Applications ask \"what is the state now?\", analysts ask \"how did it develop?\". Today you build the structure that answers the second question: stars, dimensions with history, and facts you can trust.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: stars and history",
+   "cheat": "```\n            dim_date\n               |\ndim_customer - fact_sales - dim_product        a star: facts in the middle, descriptions around it\n               |\n            dim_region\n```\n\n- **Fact table:** one row per event (an order line, a payment). Numbers to add up plus keys to the dimensions. Long and narrow.\n- **Dimension table:** one row per thing (product, customer, day) with descriptive columns for filters and groups. Short and wide.\n- **Grain:** what does one row of the fact table mean? Write this sentence down first: \"one row per order line\".\n- **Surrogate key:** a meaningless number made by the warehouse (`product_key`). It allows several versions of one product and protects against changed source keys.\n- **Unknown member:** row `-1` in every dimension. Facts with an unknown key point to it and are not lost.\n\n| slowly changing dimension | what happens to an old value |\n|---|---|\n| type 1 | overwritten, history is lost |\n| type 2 | the old row is closed (`valid_to`), a new row is added |\n| type 3 | the previous value is kept in an extra column |\n\n```\n-- type 2: which version was valid at the time of the sale?\nJOIN dim_customer AS d ON d.customer_id = s.customer_id\n                      AND s.sale_date >= d.valid_from AND s.sale_date < d.valid_to\n```",
+   "tasks": [
+    {
+     "id": "d18-s01",
+     "type": "sql",
+     "title": "The date dimension",
+     "topic": "dim_date, smart integer keys",
+     "brief": "Build a small date dimension.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Create and fill the temp table **`#dim_date`** with one row per day of **2026** from `core.calendar`:\n\n- `date_key INT PRIMARY KEY`: the date as a number, such as `20260601`\n- `full_date DATE`\n- `year_month CHAR(7)`: `2026-06`\n- `quarter_name CHAR(7)`: `2026-Q2`\n- `weekday_name VARCHAR(12)`\n- `is_working_day BIT`: 1 when it is neither weekend nor holiday",
+     "starter": "CREATE TABLE #dim_date (\n\n);\n\n-- and fill it",
+     "hints": [
+      "`year_no * 10000 + month_no * 100 + day_no` builds the key.",
+      "`RIGHT(CONCAT('0', month_no), 2)` gives two digits."
+     ],
+     "solution": "CREATE TABLE #dim_date (\n    date_key INT NOT NULL PRIMARY KEY,\n    full_date DATE NOT NULL,\n    year_month CHAR(7) NOT NULL,\n    quarter_name CHAR(7) NOT NULL,\n    weekday_name VARCHAR(12) NOT NULL,\n    is_working_day BIT NOT NULL\n);\n\nINSERT INTO #dim_date (date_key, full_date, year_month, quarter_name, weekday_name, is_working_day)\nSELECT year_no * 10000 + month_no * 100 + day_no,\n       date_key,\n       CONCAT(year_no, '-', RIGHT(CONCAT('0', month_no), 2)),\n       CONCAT(year_no, '-Q', quarter_no),\n       weekday_name,\n       CASE WHEN is_weekend = 0 AND is_holiday = 0 THEN 1 ELSE 0 END\nFROM core.calendar\nWHERE year_no = 2026;",
+     "explain": "The date is the one dimension where a readable key (`20260601`) is common: it sorts correctly and helps when you look at raw facts. Ready-made labels save every report from formatting dates itself, and \"working day\" has one definition for the whole company.",
+     "pg": "`to_char(d, 'YYYYMMDD')::int`, `to_char(d, 'YYYY-MM')`, days from `generate_series`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT date_key, full_date, year_month, quarter_name, weekday_name, is_working_day FROM #dim_date ORDER BY date_key;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d18-s02",
+     "type": "sql",
+     "title": "A dimension with an unknown member",
+     "topic": "surrogate keys, IDENTITY, row -1",
+     "brief": "Load products into a dimension table.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "`#dim_product (product_key INT IDENTITY(1,1), product_id, product_name, category_name, main_category)` exists and is empty.\n\n1. Insert the **unknown member** first: `product_key = -1`, `product_id = -1`, and `Unknown` in all three text columns. Use `SET IDENTITY_INSERT #dim_product ON` and `OFF`.\n2. Then insert all products **in the order of `product_id`**. `category_name` is the category of the product, `main_category` the name of its parent category.",
+     "starter": "-- unknown member, then all products",
+     "hints": [
+      "`SET IDENTITY_INSERT ... ON` allows an explicit value for the identity column.",
+      "Join the categories twice: once for the category, once for its parent."
+     ],
+     "solution": "SET IDENTITY_INSERT #dim_product ON;\n\nINSERT INTO #dim_product (product_key, product_id, product_name, category_name, main_category)\nVALUES (-1, -1, N'Unknown', N'Unknown', N'Unknown');\n\nSET IDENTITY_INSERT #dim_product OFF;\n\nINSERT INTO #dim_product (product_id, product_name, category_name, main_category)\nSELECT p.product_id, p.product_name, c.category_name, m.category_name\nFROM market.products AS p\nJOIN market.categories AS c ON c.category_id = p.category_id\nJOIN market.categories AS m ON m.category_id = c.parent_id\nORDER BY p.product_id;",
+     "explain": "The category hierarchy is flattened into columns of the dimension: a star has no tables behind tables. That repeats texts, but it makes every report a simple join. (If you normalise the dimension again, you get a *snowflake*.) The unknown member catches facts whose product is missing in the source, so that the totals stay right.",
+     "pg": "`product_key int GENERATED BY DEFAULT AS IDENTITY` accepts explicit values without a switch.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT d.product_key, d.product_id, d.product_name, d.category_name, d.main_category\nFROM #dim_product AS d\nWHERE d.product_id <= 40\nORDER BY d.product_id;",
+      "setup": "CREATE TABLE #dim_product (\n    product_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY,\n    product_id INT NOT NULL UNIQUE,\n    product_name NVARCHAR(120) NOT NULL,\n    category_name NVARCHAR(60) NOT NULL,\n    main_category NVARCHAR(60) NOT NULL\n);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d18-s03",
+     "type": "sql",
+     "title": "Facts find their dimensions",
+     "topic": "surrogate key lookup, unknown member",
+     "brief": "Load sales into a fact table.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "The staging table `#sales (sale_id, sale_date, product_id, qty, amount)` must go into `#fact_sales (sale_id, date_key, product_key, qty, amount)`. The dimension `#dim_product (product_key, product_id, product_name)` exists, including the unknown member `-1`.\n\n- `date_key`: the date as a number, such as `20260601`\n- `product_key` from the dimension; products that are not there (or NULL) get `-1`\n- sales that are **already** in the fact table are not inserted again",
+     "starter": "-- load #fact_sales",
+     "hints": [
+      "LEFT JOIN to the dimension, then `ISNULL(product_key, -1)`.",
+      "Style 112 of CONVERT is `yyyymmdd`.",
+      "`NOT EXISTS` against the fact table makes the load repeatable."
+     ],
+     "solution": "INSERT INTO #fact_sales (sale_id, date_key, product_key, qty, amount)\nSELECT s.sale_id,\n       CAST(CONVERT(CHAR(8), s.sale_date, 112) AS INT),\n       ISNULL(d.product_key, -1),\n       s.qty,\n       s.amount\nFROM #sales AS s\nLEFT JOIN #dim_product AS d ON d.product_id = s.product_id\nWHERE NOT EXISTS (SELECT 1 FROM #fact_sales AS f WHERE f.sale_id = s.sale_id);",
+     "explain": "An inner join to the dimension would drop sales with unknown products, and the revenue in the warehouse would be lower than in the source: the classic bug of young warehouses. With `-1` the money is there, and a report on \"Unknown\" shows how much cleaning is left to do.",
+     "pg": "`to_char(s.sale_date, 'YYYYMMDD')::int`",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT sale_id, date_key, product_key, qty, amount FROM #fact_sales ORDER BY sale_id;",
+      "setup": "CREATE TABLE #dim_product (product_key INT NOT NULL PRIMARY KEY, product_id INT NOT NULL, product_name NVARCHAR(50) NOT NULL);\nINSERT INTO #dim_product (product_key, product_id, product_name) VALUES (-1, -1, N'Unknown'), (1, 501, N'Kettle'), (2, 502, N'Iron'), (3, 503, N'Lamp');\nCREATE TABLE #sales (sale_id INT NOT NULL, sale_date DATE NOT NULL, product_id INT NULL, qty INT NOT NULL, amount DECIMAL(12,2) NOT NULL);\nINSERT INTO #sales (sale_id, sale_date, product_id, qty, amount)\nVALUES (1, '20260601', 501, 1, 189000), (2, '20260601', 777, 2, 50000), (3, '20260602', 503, 1, 96000), (4, '20260603', NULL, 1, 10000), (5, '20260603', 502, 3, 720000);\nCREATE TABLE #fact_sales (sale_id INT NOT NULL PRIMARY KEY, date_key INT NOT NULL, product_key INT NOT NULL, qty INT NOT NULL, amount DECIMAL(12,2) NOT NULL);\nINSERT INTO #fact_sales (sale_id, date_key, product_key, qty, amount) VALUES (1, 20260601, 1, 1, 189000);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d18-s04",
+     "type": "sql",
+     "title": "History that never forgets",
+     "topic": "slowly changing dimension type 2",
+     "brief": "Close old versions and add new ones.",
+     "minutes": 14,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#dim_customer (customer_key IDENTITY, customer_id, city, segment, valid_from, valid_to, is_current)` keeps the history of customers. Current rows have `valid_to = '9999-12-31'` and `is_current = 1`. `#snapshot (customer_id, city, segment)` is the state of the source on **2026-07-01**.\n\nWrite the type 2 load:\n\n1. customers whose `city` **or** `segment` changed: close the current row (`valid_to = '20260701'`, `is_current = 0`)\n2. insert a new current row for the changed customers **and** for new customers, valid from `2026-07-01`\n3. unchanged customers and customers missing from the snapshot stay as they are\n\n`valid_to` is **exclusive**: the old version ends where the new one begins.",
+     "starter": "DECLARE @today DATE = '20260701';",
+     "hints": [
+      "Step 1 is an UPDATE with a join to the snapshot and the condition \"something is different\".",
+      "Which customers have no current row after step 1? Exactly those need a new one.",
+      "`'99991231'` as the open end."
+     ],
+     "solution": "DECLARE @today DATE = '20260701';\n\nUPDATE d\nSET d.valid_to = @today,\n    d.is_current = 0\nFROM #dim_customer AS d\nJOIN #snapshot AS s ON s.customer_id = d.customer_id\nWHERE d.is_current = 1\n  AND (d.city <> s.city OR d.segment <> s.segment);\n\nINSERT INTO #dim_customer (customer_id, city, segment, valid_from, valid_to, is_current)\nSELECT s.customer_id, s.city, s.segment, @today, '99991231', 1\nFROM #snapshot AS s\nWHERE NOT EXISTS (SELECT 1\n                  FROM #dim_customer AS d\n                  WHERE d.customer_id = s.customer_id\n                    AND d.is_current = 1);",
+     "explain": "After step 1, changed customers have no current row any more, and new customers never had one. So step 2 needs only one simple rule: insert everybody without a current row. Running the script twice changes nothing. Both steps belong in one transaction. Type 2 is the most popular modelling question in data engineering interviews; practise writing it without looking.",
+     "pg": "The same two statements, wrapped in `BEGIN; ... COMMIT;`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT customer_id, city, segment, valid_from, valid_to, is_current FROM #dim_customer ORDER BY customer_id, valid_from;",
+      "setup": "CREATE TABLE #dim_customer (\n    customer_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY,\n    customer_id INT NOT NULL, city NVARCHAR(40) NOT NULL, segment VARCHAR(10) NOT NULL,\n    valid_from DATE NOT NULL, valid_to DATE NOT NULL, is_current BIT NOT NULL\n);\n\n     INSERT INTO #dim_customer (customer_id, city, segment, valid_from, valid_to, is_current)\n     VALUES (1, N'Tashkent', 'gold', '20250101', '99991231', 1), (2, N'Bukhara', 'silver', '20250101', '20260101', 0), (2, N'Samarkand', 'silver', '20260101', '99991231', 1),\n            (3, N'Navoi', 'bronze', '20250601', '99991231', 1), (4, N'Khiva', 'gold', '20250601', '99991231', 1);\n     CREATE TABLE #snapshot (customer_id INT NOT NULL PRIMARY KEY, city NVARCHAR(40) NOT NULL, segment VARCHAR(10) NOT NULL);\n     INSERT INTO #snapshot (customer_id, city, segment)\n     VALUES (1, N'Tashkent', 'platinum'), (2, N'Samarkand', 'silver'), (3, N'Tashkent', 'silver'), (5, N'Nukus', 'bronze');",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d18-s05",
+     "type": "sql",
+     "title": "Revenue by the city of that time",
+     "topic": "point-in-time join to a type 2 dimension",
+     "brief": "Use the version that was valid on the sale date.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#dim_customer` has a type 2 history (see the task before; `valid_to` is exclusive). `#sales (sale_id, customer_id, sale_date, amount)` contains sales.\n\nReturn the revenue per `city` the customer lived in **at the time of the sale**:\n\n- `city`, `sales`, `revenue`\n- highest revenue first, then `city`",
+     "starter": "-- #sales and #dim_customer are ready",
+     "hints": [
+      "The join has three conditions: the customer, from, to.",
+      "`valid_to` is exclusive: use `<`."
+     ],
+     "solution": "SELECT d.city, COUNT(*) AS sales, SUM(s.amount) AS revenue\nFROM #sales AS s\nJOIN #dim_customer AS d\n     ON d.customer_id = s.customer_id\n    AND s.sale_date >= d.valid_from\n    AND s.sale_date <  d.valid_to\nGROUP BY d.city\nORDER BY revenue DESC, d.city;",
+     "explain": "Because the ranges are half-open and do not overlap, exactly one version matches each sale. In a finished warehouse, this lookup happens **once**, while the facts are loaded: the fact row stores the surrogate key of the right version, and reports only need a plain join on that key.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #dim_customer (\n    customer_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY,\n    customer_id INT NOT NULL, city NVARCHAR(40) NOT NULL, segment VARCHAR(10) NOT NULL,\n    valid_from DATE NOT NULL, valid_to DATE NOT NULL, is_current BIT NOT NULL\n);\n\n     INSERT INTO #dim_customer (customer_id, city, segment, valid_from, valid_to, is_current)\n     VALUES (1, N'Tashkent', 'gold', '20250101', '20260301', 0), (1, N'Navoi', 'gold', '20260301', '99991231', 1),\n            (2, N'Bukhara', 'silver', '20250101', '20260101', 0), (2, N'Tashkent', 'silver', '20260101', '20260501', 0), (2, N'Bukhara', 'gold', '20260501', '99991231', 1),\n            (3, N'Navoi', 'bronze', '20250601', '99991231', 1);\n     CREATE TABLE #sales (sale_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, sale_date DATE NOT NULL, amount DECIMAL(12,2) NOT NULL);\n     INSERT INTO #sales (sale_id, customer_id, sale_date, amount)\n     VALUES (1, 1, '20260228', 100), (2, 1, '20260301', 200), (3, 2, '20251231', 50), (4, 2, '20260101', 70), (5, 2, '20260430', 30), (6, 2, '20260501', 500), (7, 3, '20260601', 80);"
+     }
+    },
+    {
+     "id": "d18-s06",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The warehouse earns too much",
+     "topic": "duplicate matches in a type 2 dimension",
+     "brief": "Fix a report that counts sales several times.",
+     "minutes": 7,
+     "level": 3,
+     "ticket": "Total revenue in the source is **1,030**. This report shows more. Find the reason and fix it: every sale must count once, with the customer's **current** segment.\n\nColumns: `segment`, `revenue`, sorted by `segment`.",
+     "starter": "SELECT d.segment, SUM(s.amount) AS revenue\nFROM #sales AS s\nJOIN #dim_customer AS d ON d.customer_id = s.customer_id\nGROUP BY d.segment\nORDER BY d.segment;",
+     "hints": [
+      "How many rows does `#dim_customer` have for customer 2?",
+      "\"Current segment\" means one row per customer: `is_current = 1`."
+     ],
+     "solution": "SELECT d.segment, SUM(s.amount) AS revenue\nFROM #sales AS s\nJOIN #dim_customer AS d\n     ON d.customer_id = s.customer_id\n    AND d.is_current = 1\nGROUP BY d.segment\nORDER BY d.segment;",
+     "explain": "A type 2 dimension has several rows per business key. Joining on `customer_id` alone is fan-out in a new costume. Decide which question you answer: the current state (`is_current = 1`) or the state at the time of the event (date range). Both are valid, and they give different numbers; the report title should say which one it is.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #dim_customer (\n    customer_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY,\n    customer_id INT NOT NULL, city NVARCHAR(40) NOT NULL, segment VARCHAR(10) NOT NULL,\n    valid_from DATE NOT NULL, valid_to DATE NOT NULL, is_current BIT NOT NULL\n);\n\n     INSERT INTO #dim_customer (customer_id, city, segment, valid_from, valid_to, is_current)\n     VALUES (1, N'Tashkent', 'gold', '20250101', '20260301', 0), (1, N'Navoi', 'gold', '20260301', '99991231', 1),\n            (2, N'Bukhara', 'silver', '20250101', '20260101', 0), (2, N'Tashkent', 'silver', '20260101', '20260501', 0), (2, N'Bukhara', 'gold', '20260501', '99991231', 1),\n            (3, N'Navoi', 'bronze', '20250601', '99991231', 1);\n     CREATE TABLE #sales (sale_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, sale_date DATE NOT NULL, amount DECIMAL(12,2) NOT NULL);\n     INSERT INTO #sales (sale_id, customer_id, sale_date, amount)\n     VALUES (1, 1, '20260228', 100), (2, 1, '20260301', 200), (3, 2, '20251231', 50), (4, 2, '20260101', 70), (5, 2, '20260430', 30), (6, 2, '20260501', 500), (7, 3, '20260601', 80);"
+     }
+    },
+    {
+     "id": "d18-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Design decisions",
+     "topic": "grain, additivity, modelling",
+     "minutes": 6,
+     "ticket": "Five questions from modelling interviews. Decide before you read the explanations.",
+     "questions": [
+      {
+       "prompt": "You model the sales of an online shop. What do you decide **first**?",
+       "type": "choice",
+       "options": [
+        "The grain: what one row of the fact table means",
+        "The names of the dimensions",
+        "The indexes"
+       ],
+       "answer": 0,
+       "explain": "Business process, grain, dimensions, facts: in this order (Kimball). With an unclear grain, every sum is a gamble."
+      },
+      {
+       "prompt": "Which of these can you **not** add up over several days?",
+       "type": "choice",
+       "options": [
+        "Account balance at the end of the day",
+        "Number of items sold",
+        "Payment amount"
+       ],
+       "answer": 0,
+       "explain": "A balance is *semi-additive*: you may add it over customers, but not over time. For a month, take the last day or the average."
+      },
+      {
+       "prompt": "A customer moves from Bukhara to Tashkent. Old sales must stay with Bukhara in all reports. Which type?",
+       "type": "choice",
+       "options": [
+        "Type 2",
+        "Type 1",
+        "Type 0"
+       ],
+       "answer": 0,
+       "explain": "Type 2 keeps both versions. Type 1 would move the whole history to Tashkent."
+      },
+      {
+       "prompt": "Somebody corrects a typo in a customer's name. Which type fits this column?",
+       "type": "choice",
+       "options": [
+        "Type 1: overwrite",
+        "Type 2: new version",
+        "New fact row"
+       ],
+       "answer": 0,
+       "explain": "Nobody wants a history of typos. Real dimensions mix the types per column."
+      },
+      {
+       "prompt": "What is the main difference between a star schema and the tables of an application (OLTP)?",
+       "type": "choice",
+       "options": [
+        "The star repeats descriptive data to make reading simple and fast; OLTP is normalised to make writing safe",
+        "The star has more tables",
+        "OLTP tables have no keys"
+       ],
+       "answer": 0,
+       "explain": "Normalised tables avoid contradictions when many users write. Warehouses are written by one careful process and read by everybody."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: loading a warehouse",
+   "cheat": "```\nimport bisect, hashlib\n\nbisect.bisect_right(days, day) - 1                 # index of the last value <= day in a sorted list\n\ndef row_hash(row, columns):                        # detect changes by comparing one value\n    text = \"\\x1f\".join(\"\" if row[c] is None else str(row[c]) for c in columns)\n    return hashlib.sha256(text.encode(\"utf-8\")).hexdigest()\n```\n\n**Loading order in a warehouse**\n\n1. dimensions first (new members, changed attributes)\n2. then facts: look up the surrogate keys, unknown ones get `-1`\n3. then summary tables\n4. finally checks: row counts, sums against the source, no fact without a partner\n\n- A load for a day must be repeatable: delete the day and insert it again, or upsert by the business key.\n- Use a far date such as `9999-12-31` for \"still valid\". It makes range conditions simpler than NULL.",
+   "tasks": [
+    {
+     "id": "d18-p01",
+     "type": "python",
+     "title": "Date dimension in Python",
+     "topic": "datetime, generating rows",
+     "brief": "Generate the rows of a date dimension.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Write `date_rows(first, last, holidays=())`. `first` and `last` are ISO texts, both included; `holidays` is a collection of ISO texts. Return a list of dicts:\n\n```\n{\"date_key\": 20260601, \"date\": \"2026-06-01\", \"year\": 2026, \"quarter\": \"2026-Q2\", \"month\": \"2026-06\",\n \"iso_week\": \"2026-W23\", \"weekday\": 1, \"is_working_day\": True}\n```\n\n`weekday` is 1 for Monday to 7 for Sunday. The ISO week can belong to another year than the date (1 January 2027 lies in `2026-W53`). Saturday, Sunday and holidays are not working days.",
+     "starter": "from datetime import date, timedelta\n\n\ndef date_rows(first, last, holidays=()):\n    pass",
+     "hints": [
+      "`day.isocalendar()` has the attributes `year`, `week` and `weekday`.",
+      "Quarter: `(month - 1) // 3 + 1`."
+     ],
+     "tests": [
+      {
+       "name": "one day",
+       "code": "expect(date_rows('2026-06-01', '2026-06-01'), [{'date_key': 20260601, 'date': '2026-06-01', 'year': 2026, 'quarter': '2026-Q2', 'month': '2026-06', 'iso_week': '2026-W23', 'weekday': 1, 'is_working_day': True}], 'date_rows(...)')"
+      },
+      {
+       "name": "number of days and leap year",
+       "code": "expect((len(date_rows('2026-01-01', '2026-12-31')), len(date_rows('2028-02-28', '2028-03-01'))), (365, 3), 'number of rows')"
+      },
+      {
+       "name": "ISO week at the turn of the year",
+       "code": "expect([r['iso_week'] for r in date_rows('2026-12-31', '2027-01-04')], ['2026-W53'] * 4 + ['2027-W01'], 'ISO weeks')"
+      },
+      {
+       "name": "holidays and weekends",
+       "code": "r = date_rows('2026-06-05', '2026-06-08', holidays={'2026-06-08'})\nexpect([x['is_working_day'] for x in r], [True, False, False, False], 'Friday to Monday, Monday is a holiday')"
+      },
+      {
+       "name": "quarters",
+       "code": "expect([date_rows(d, d)[0]['quarter'] for d in ('2026-03-31', '2026-04-01', '2026-10-01')], ['2026-Q1', '2026-Q2', '2026-Q4'], 'quarters')"
+      }
+     ],
+     "solution": "from datetime import date, timedelta\n\n\ndef date_rows(first, last, holidays=()):\n    start, end = date.fromisoformat(first), date.fromisoformat(last)\n    rows = []\n    for offset in range((end - start).days + 1):\n        day = start + timedelta(days=offset)\n        iso = day.isocalendar()\n        rows.append({\n            \"date_key\": int(day.strftime(\"%Y%m%d\")),\n            \"date\": day.isoformat(),\n            \"year\": day.year,\n            \"quarter\": f\"{day.year}-Q{(day.month - 1) // 3 + 1}\",\n            \"month\": day.strftime(\"%Y-%m\"),\n            \"iso_week\": f\"{iso.year}-W{iso.week:02d}\",\n            \"weekday\": iso.weekday,\n            \"is_working_day\": iso.weekday <= 5 and day.isoformat() not in holidays,\n        })\n    return rows",
+     "explain": "`isocalendar()` returns year, week and weekday by the ISO rules, where a week belongs to the year of its Thursday. Combining `day.year` with the ISO week is a popular January bug: it creates a week \"2027-W53\"."
+    },
+    {
+     "id": "d18-p02",
+     "type": "python",
+     "kind": "fix",
+     "title": "Two rows, one hash",
+     "topic": "change detection with hashes",
+     "brief": "Fix a fingerprint that overlooks changes.",
+     "minutes": 6,
+     "level": 3,
+     "ticket": "`row_hash` builds a fingerprint of a row; if it is equal to the stored one, the row counts as unchanged. Some real changes are not noticed. Find out why and fix it.\n\nDifferent rows must give different texts before hashing. In particular, `None`, the empty text and the text `None` are three different values. The order of the columns is given by `columns`.",
+     "starter": "import hashlib\n\n\ndef row_hash(row, columns):\n    text = \"\".join(str(row[c]) for c in columns)\n    return hashlib.sha256(text.encode(\"utf-8\")).hexdigest()",
+     "hints": [
+      "Print the text before it is hashed for the rows of the first test.",
+      "You need a representation that keeps the borders between values visible.",
+      "`json.dumps(list_of_values, default=str)` quotes and escapes for you."
+     ],
+     "tests": [
+      {
+       "name": "moved characters",
+       "code": "a = row_hash({'first': 'ab', 'last': 'c'}, ['first', 'last'])\nb = row_hash({'first': 'a', 'last': 'bc'}, ['first', 'last'])\nexpect(a == b, False, \"hash of ('ab', 'c') equals hash of ('a', 'bc')\")"
+      },
+      {
+       "name": "None, empty text and the text None",
+       "code": "h = [row_hash({'x': v}, ['x']) for v in (None, '', 'None')]\nexpect(len(set(h)), 3, 'different hashes for None, empty text and the text None')"
+      },
+      {
+       "name": "same row, same hash",
+       "code": "expect(row_hash({'a': 1, 'b': 'x'}, ['a', 'b']) == row_hash({'b': 'x', 'a': 1}, ['a', 'b']), True, 'hashes of equal rows')"
+      },
+      {
+       "name": "only the given columns count",
+       "code": "expect(row_hash({'a': 1, 'loaded_at': 5}, ['a']) == row_hash({'a': 1, 'loaded_at': 9}, ['a']), True, 'hashes with different loaded_at')"
+      },
+      {
+       "name": "a separator inside the data",
+       "code": "seen = set()\nfor s in ('|', ',', ';', '\\x1f', '\\t', '\\n', '#', '~'):\n    a = row_hash({'x': 'a' + s, 'y': 'b'}, ['x', 'y']); b = row_hash({'x': 'a', 'y': s + 'b'}, ['x', 'y'])\n    if a == b: seen.add(repr(s))\nexpect(sorted(seen), [], 'characters that still lead to equal hashes')"
+      },
+      {
+       "name": "still a sha256 text",
+       "code": "expect(len(row_hash({'a': 1}, ['a'])), 64, 'length')"
+      }
+     ],
+     "solution": "import hashlib\nimport json\n\n\ndef row_hash(row, columns):\n    text = json.dumps([row[c] for c in columns], ensure_ascii=False, default=str)\n    return hashlib.sha256(text.encode(\"utf-8\")).hexdigest()",
+     "explain": "Without a separator, `ab|c` and `a|bc` melt into the same text. A separator helps until it appears in the data. `json.dumps` writes quotes and escapes, so every list of values has its own text, and `None` becomes `null`. In T-SQL, `HASHBYTES('SHA2_256', CONCAT_WS('|', a, b))` has the same weakness: `CONCAT_WS` skips NULLs completely."
+    },
+    {
+     "id": "d18-p03",
+     "type": "python",
+     "title": "Type 2 in plain Python",
+     "topic": "SCD type 2 logic",
+     "brief": "Apply a snapshot to a history.",
+     "minutes": 12,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `apply_scd2(history, snapshot, today)`:\n\n- `history`: list of dicts `{\"id\", \"city\", \"segment\", \"valid_from\", \"valid_to\"}`; current versions have `valid_to = None`\n- `snapshot`: dict `{id: {\"city\": .., \"segment\": ..}}` with the current state of the source\n- `today`: ISO text\n\nReturn a **new** history, sorted by `id`, then `valid_from`:\n\n- changed attributes: the current version gets `valid_to = today`, and a new version starts today\n- new ids: a first version starts today\n- ids missing from the snapshot: the current version is **closed** today (the customer was deleted)\n- if a version already started **today** and changes again, it is overwritten instead of creating a version of zero days\n- the input is not modified, and applying the same snapshot twice changes nothing",
+     "starter": "def apply_scd2(history, snapshot, today):\n    pass",
+     "hints": [
+      "Copy the dicts first: `[dict(v) for v in history]`.",
+      "Step 1 goes through the current versions, step 2 through the snapshot.",
+      "In step 2, only ids without an open version get a new one."
+     ],
+     "tests": [
+      {
+       "name": "change, new, deleted, unchanged",
+       "code": "h = [{'id': 1, 'city': 'A', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}, {'id': 2, 'city': 'B', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}, {'id': 3, 'city': 'C', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}]\ns = {1: {'city': 'A', 'segment': 'x'}, 2: {'city': 'Z', 'segment': 'x'}, 4: {'city': 'D', 'segment': 'y'}}\nr = [(v['id'], v['city'], v['valid_from'], v['valid_to']) for v in apply_scd2(h, s, '2026-07-01')]\nexpect(r, [(1, 'A', '2026-01-01', None), (2, 'B', '2026-01-01', '2026-07-01'), (2, 'Z', '2026-07-01', None), (3, 'C', '2026-01-01', '2026-07-01'), (4, 'D', '2026-07-01', None)], 'history')"
+      },
+      {
+       "name": "twice is the same as once",
+       "code": "h = [{'id': 1, 'city': 'A', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}]\ns = {1: {'city': 'B', 'segment': 'x'}, 2: {'city': 'C', 'segment': 'x'}}\nonce = apply_scd2(h, s, '2026-07-01')\nexpect(apply_scd2(once, s, '2026-07-01'), once, 'second run')"
+      },
+      {
+       "name": "two changes on one day",
+       "code": "h = [{'id': 1, 'city': 'A', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}]\na = apply_scd2(h, {1: {'city': 'B', 'segment': 'x'}}, '2026-07-01')\nb = apply_scd2(a, {1: {'city': 'C', 'segment': 'x'}}, '2026-07-01')\nexpect([(v['city'], v['valid_from'], v['valid_to']) for v in b], [('A', '2026-01-01', '2026-07-01'), ('C', '2026-07-01', None)], 'history')"
+      },
+      {
+       "name": "the input is not modified",
+       "code": "h = [{'id': 1, 'city': 'A', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': None}]\napply_scd2(h, {}, '2026-07-01')\nexpect(h[0]['valid_to'], None, 'valid_to in the input')"
+      },
+      {
+       "name": "a deleted customer comes back",
+       "code": "h = [{'id': 1, 'city': 'A', 'segment': 'x', 'valid_from': '2026-01-01', 'valid_to': '2026-05-01'}]\nr = apply_scd2(h, {1: {'city': 'A', 'segment': 'x'}}, '2026-07-01')\nexpect([(v['valid_from'], v['valid_to']) for v in r], [('2026-01-01', '2026-05-01'), ('2026-07-01', None)], 'history')"
+      }
+     ],
+     "solution": "def apply_scd2(history, snapshot, today):\n    result = [dict(version) for version in history]\n    current = {version[\"id\"]: version for version in result if version[\"valid_to\"] is None}\n    for key, version in current.items():\n        state = snapshot.get(key)\n        if state is None:\n            version[\"valid_to\"] = today\n        elif (version[\"city\"], version[\"segment\"]) != (state[\"city\"], state[\"segment\"]):\n            if version[\"valid_from\"] == today:\n                version.update(state)\n            else:\n                version[\"valid_to\"] = today\n    still_open = {version[\"id\"] for version in result if version[\"valid_to\"] is None}\n    for key, state in snapshot.items():\n        if key not in still_open:\n            result.append({\"id\": key, **state, \"valid_from\": today, \"valid_to\": None})\n    return sorted(result, key=lambda version: (version[\"id\"], version[\"valid_from\"]))",
+     "explain": "The same two steps as in SQL: first close what changed or disappeared, then open a version for every id without an open one. Everything else follows from that. dbt calls this operation a *snapshot* and builds it for you; interviewers ask for it because it shows whether you understand time."
+    },
+    {
+     "id": "d18-p04",
+     "type": "python",
+     "title": "Find the version of that day",
+     "topic": "bisect, as-of lookup",
+     "brief": "Fast lookups in a price history.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Facts need the surrogate key that was valid on their date. Write a class `VersionLookup(versions)`; `versions` is a list of tuples `(business_id, valid_from, key)` in any order. Each version is valid until the next one of the same id begins.\n\n`find(business_id, day)` returns the key of the version valid on that day, or `-1` if the id is unknown or the day lies before the first version. It must use a binary search.",
+     "starter": "import bisect\n\n\nclass VersionLookup:\n    def __init__(self, versions):\n        pass",
+     "hints": [
+      "Keep two parallel sorted lists per id: the start days and the keys.",
+      "`bisect.bisect_right(days, day) - 1` is the index of the last start on or before the day."
+     ],
+     "tests": [
+      {
+       "name": "versions",
+       "code": "v = VersionLookup([(7, '2026-03-01', 102), (7, '2025-01-01', 101), (8, '2026-01-01', 103)])\nexpect([v.find(7, d) for d in ('2025-06-01', '2026-02-28', '2026-03-01', '2027-01-01')], [101, 101, 102, 102], 'keys of id 7')"
+      },
+      {
+       "name": "unknown id, day before the first version",
+       "code": "v = VersionLookup([(7, '2026-01-01', 1)])\nexpect((v.find(9, '2026-01-01'), v.find(7, '2025-12-31')), (-1, -1), '(unknown id, too early)')"
+      },
+      {
+       "name": "fast",
+       "code": "import time\nv = VersionLookup([(1, '%04d-01-01' % (1000 + i), i) for i in range(5000)])\nstart = time.perf_counter()\nfor _ in range(20000): v.find(1, '5999-06-01')\nexpect_true(time.perf_counter() - start < 1.5, '20,000 lookups took too long')\nexpect(v.find(1, '1500-06-01'), 500, 'key')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(VersionLookup([]).find(1, '2026-01-01'), -1, 'lookup without versions')"
+      }
+     ],
+     "solution": "import bisect\nfrom collections import defaultdict\n\n\nclass VersionLookup:\n    def __init__(self, versions):\n        self._days, self._keys = defaultdict(list), defaultdict(list)\n        for business_id, valid_from, key in sorted(versions):\n            self._days[business_id].append(valid_from)\n            self._keys[business_id].append(key)\n\n    def find(self, business_id, day):\n        position = bisect.bisect_right(self._days.get(business_id, []), day) - 1\n        return self._keys[business_id][position] if position >= 0 else -1",
+     "explain": "`bisect_right` counts how many versions began on or before the day; the last of them is the valid one. ISO dates compare correctly as text. Loading a million facts needs a million lookups, so the difference between 13 steps and 5,000 matters."
+    },
+    {
+     "id": "d18-p05",
+     "type": "python",
+     "title": "From one wide table to a star",
+     "topic": "normalising, surrogate keys",
+     "brief": "Split flat rows into dimensions and facts.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "A flat export has one dict per sale with `sale_id`, `date`, `product`, `category`, `city`, `amount`. Write `build_star(rows)` that returns a dict with three lists of tuples:\n\n- `dim_product`: `(product_key, product, category)`, one row per product, keys 1, 2, 3 ... in **alphabetical** order of the product. The first row is `(-1, \"Unknown\", \"Unknown\")`\n- `dim_city`: `(city_key, city)`, in the same way, with `(-1, \"Unknown\")`\n- `fact_sales`: `(sale_id, date_key, product_key, city_key, amount)` in the order of the input; `date_key` is a number like `20260601`\n\nA missing product or city (None or empty) uses the key `-1`. If the same product appears with different categories, raise `ValueError`.",
+     "starter": "def build_star(rows):\n    pass",
+     "hints": [
+      "Go through the rows once to collect products, categories and cities.",
+      "`enumerate(sorted(names), start=1)` creates the keys.",
+      "`keys.get(value, -1)` handles missing values."
+     ],
+     "tests": [
+      {
+       "name": "small star",
+       "code": "rows = [{'sale_id': 1, 'date': '2026-06-01', 'product': 'Tea', 'category': 'Food', 'city': 'Navoi', 'amount': 5}, {'sale_id': 2, 'date': '2026-06-02', 'product': 'Iron', 'category': 'Home', 'city': 'Khiva', 'amount': 9}, {'sale_id': 3, 'date': '2026-06-02', 'product': 'Tea', 'category': 'Food', 'city': 'Khiva', 'amount': 7}]\nexpect(build_star(rows), {'dim_product': [(-1, 'Unknown', 'Unknown'), (1, 'Iron', 'Home'), (2, 'Tea', 'Food')], 'dim_city': [(-1, 'Unknown'), (1, 'Khiva'), (2, 'Navoi')], 'fact_sales': [(1, 20260601, 2, 2, 5), (2, 20260602, 1, 1, 9), (3, 20260602, 2, 1, 7)]}, 'build_star(rows)')"
+      },
+      {
+       "name": "missing values",
+       "code": "rows = [{'sale_id': 1, 'date': '2026-06-01', 'product': None, 'category': None, 'city': '', 'amount': 5}]\nexpect(build_star(rows), {'dim_product': [(-1, 'Unknown', 'Unknown')], 'dim_city': [(-1, 'Unknown')], 'fact_sales': [(1, 20260601, -1, -1, 5)]}, 'build_star(rows)')"
+      },
+      {
+       "name": "contradicting categories",
+       "code": "rows = [{'sale_id': i, 'date': '2026-06-01', 'product': 'Tea', 'category': c, 'city': 'x', 'amount': 1} for i, c in enumerate(['Food', 'Drinks'])]\nexpect_raises(ValueError, lambda: build_star(rows))"
+      },
+      {
+       "name": "the revenue is the same as before",
+       "code": "rows = [{'sale_id': i, 'date': '2026-06-01', 'product': p, 'category': 'c', 'city': None, 'amount': 10} for i, p in enumerate(['a', None, 'b', 'a'])]\nexpect(sum(f[4] for f in build_star(rows)['fact_sales']), 40, 'sum of the amounts')"
+      }
+     ],
+     "solution": "def build_star(rows):\n    categories, cities = {}, set()\n    for row in rows:\n        if row[\"product\"]:\n            known = categories.setdefault(row[\"product\"], row[\"category\"])\n            if known != row[\"category\"]:\n                raise ValueError(f\"{row['product']} has the categories {known} and {row['category']}\")\n        if row[\"city\"]:\n            cities.add(row[\"city\"])\n    product_keys = {name: key for key, name in enumerate(sorted(categories), start=1)}\n    city_keys = {name: key for key, name in enumerate(sorted(cities), start=1)}\n    return {\n        \"dim_product\": [(-1, \"Unknown\", \"Unknown\")] + [(key, name, categories[name]) for name, key in product_keys.items()],\n        \"dim_city\": [(-1, \"Unknown\")] + [(key, name) for name, key in city_keys.items()],\n        \"fact_sales\": [\n            (row[\"sale_id\"], int(row[\"date\"].replace(\"-\", \"\")),\n             product_keys.get(row[\"product\"], -1), city_keys.get(row[\"city\"], -1), row[\"amount\"])\n            for row in rows\n        ],\n    }",
+     "explain": "Dimensions first, facts second, because facts need the keys. `dict.get(name, -1)` is the lookup with the unknown member. A product with two categories is a contradiction in the source; stopping is better than choosing one by accident."
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d18-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is a star schema, and why is it used?",
+       "a": "A fact table with measurable events in the middle, and dimension tables with descriptions around it. The fact table has numbers and keys, the dimensions have the texts for filters and groups.\n\nIt is easy to understand, needs few joins, and engines such as columnstore are optimised for it. The price is repeated text in the dimensions, which does not matter, because a controlled load writes them.",
+       "topic": "modelling"
+      },
+      {
+       "q": "Explain slowly changing dimensions. How do you implement type 2?",
+       "a": "They describe what happens when an attribute of a dimension changes. Type 1 overwrites, type 2 keeps the history as several rows with `valid_from`, `valid_to` and a current flag, type 3 keeps the previous value in a column.\n\nType 2 load: compare the source with the current rows, close the changed ones by setting `valid_to`, and insert a new current row for changed and new members, in one transaction. Facts store the surrogate key of the version valid at the time of the event.",
+       "topic": "modelling"
+      },
+      {
+       "q": "How would you design a warehouse for an online marketplace?",
+       "a": "I ask for the most important questions of the business first. Then I choose a process, for example sales, and fix the grain: one row per order line. Dimensions: date, customer, product, seller, region, status. Measures: quantity, amount, discount.\n\nOrders and payments have different grains, so they become separate fact tables that share dimensions. I load through staging, use surrogate keys and type 2 where history matters, and finish each load with a reconciliation.",
+       "topic": "modelling"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d18-b01",
+     "type": "sql",
+     "title": "Load a star for June",
+     "topic": "dimensions, facts, control total",
+     "brief": "Build and fill a small star schema in one script.",
+     "minutes": 22,
+     "level": 3,
+     "ticket": "Three empty tables are ready:\n\n```\n#dim_region (region_key INT IDENTITY(1,1), region_id, region_name, macro_zone)\n#dim_status (status_key INT IDENTITY(1,1), status)\n#fact_orders (order_id INT PRIMARY KEY, date_key INT, region_key INT, status_key INT, items INT, total DECIMAL(18,2), paid DECIMAL(18,2))\n```\n\nThe **grain** of the fact table: one row per **order** placed in **June 2026**. Write the script:\n\n1. fill both dimensions: regions in the order of `region_id`, statuses in alphabetical order\n2. fill the facts: `date_key` like `20260601`, the two surrogate keys, `items` (number of order lines), `total` (sum of the line totals), `paid` (sum of the **successful** payments, 0 if none)\n3. as the last statement, return a **reconciliation** with one row: `source_orders`, `fact_orders`, `source_total`, `fact_total`. The source numbers come from the `market` tables",
+     "starter": "-- dimensions, facts, reconciliation",
+     "hints": [
+      "Say the grain aloud, then make sure that every joined table has at most one row per order.",
+      "`INSERT ... SELECT ... ORDER BY` assigns the identity values in this order.",
+      "The reconciliation is one SELECT with four scalar subqueries."
+     ],
+     "solution": "INSERT INTO #dim_region (region_id, region_name, macro_zone)\nSELECT region_id, region_name, macro_zone\nFROM core.regions\nORDER BY region_id;\n\nINSERT INTO #dim_status (status)\nSELECT DISTINCT status\nFROM market.orders\nORDER BY status;\n\nWITH items AS (\n    SELECT order_id, COUNT(*) AS items,\n           SUM(quantity * unit_price * (100 - discount_pct) / 100) AS total\n    FROM market.order_items\n    GROUP BY order_id\n),\npaid AS (\n    SELECT order_id, SUM(amount) AS paid\n    FROM pay.payments\n    WHERE status = 'success'\n    GROUP BY order_id\n)\nINSERT INTO #fact_orders (order_id, date_key, region_key, status_key, items, total, paid)\nSELECT o.order_id,\n       CAST(CONVERT(CHAR(8), o.order_date, 112) AS INT),\n       r.region_key,\n       s.status_key,\n       i.items,\n       i.total,\n       ISNULL(p.paid, 0)\nFROM market.orders AS o\nJOIN items AS i ON i.order_id = o.order_id\nJOIN #dim_region AS r ON r.region_id = o.delivery_region_id\nJOIN #dim_status AS s ON s.status = o.status\nLEFT JOIN paid AS p ON p.order_id = o.order_id\nWHERE o.order_date >= '20260601'\n  AND o.order_date <  '20260701';\n\nSELECT (SELECT COUNT(*) FROM market.orders WHERE order_date >= '20260601' AND order_date < '20260701') AS source_orders,\n       (SELECT COUNT(*) FROM #fact_orders) AS fact_orders,\n       (SELECT CAST(SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS DECIMAL(18,2))\n        FROM market.orders AS o JOIN market.order_items AS oi ON oi.order_id = o.order_id\n        WHERE o.order_date >= '20260601' AND o.order_date < '20260701') AS source_total,\n       (SELECT SUM(total) FROM #fact_orders) AS fact_total;",
+     "explain": "Dimensions, facts, reconciliation: the skeleton of every warehouse load. The grain decides everything: one row per order means that items and payments are aggregated **before** the join. The reconciliation compares the warehouse with the source by an independent path; if the pairs differ, the load must not be published.",
+     "pg": "The same script with `to_char` for the key and `COALESCE`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #dim_region (region_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY, region_id INT NOT NULL, region_name NVARCHAR(60) NOT NULL, macro_zone NVARCHAR(20) NOT NULL);\nCREATE TABLE #dim_status (status_key INT IDENTITY(1,1) NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);\nCREATE TABLE #fact_orders (order_id INT NOT NULL PRIMARY KEY, date_key INT NOT NULL, region_key INT NOT NULL, status_key INT NOT NULL, items INT NOT NULL, total DECIMAL(18,2) NOT NULL, paid DECIMAL(18,2) NOT NULL);"
+     }
+    },
+    {
+     "id": "d18-b02",
+     "type": "python",
+     "title": "Late facts and early facts",
+     "topic": "warehouse load logic, inferred members",
+     "brief": "Load facts whose dimension member is not there yet.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Sometimes a sale arrives **before** its customer. The solution is an *inferred member*: the warehouse creates a placeholder and fills it in later.\n\nWrite a class `Warehouse`:\n\n- `load_customers(rows)`: rows are dicts with `id`, `name`, `city`. New ids get the next `customer_key` (1, 2, 3 ...). A known id is updated (type 1) and keeps its key; a placeholder becomes a normal member\n- `load_sales(rows)`: rows are dicts with `sale_id`, `customer_id`, `amount`. A `sale_id` that is already loaded is ignored. An unknown `customer_id` creates a placeholder with the name `inferred <id>` and the city `None`. A `customer_id` of `None` gets the key `-1`\n- both return the number of **new** rows (customers or sales)\n- `customer(id)`: a dict `{\"key\", \"id\", \"name\", \"city\", \"inferred\"}` or `None`\n- `revenue_by_city()`: a dict `{city: revenue}`, sorted by city; sales of placeholders and unknown customers appear under `\"unknown\"`",
+     "starter": "class Warehouse:\n    def __init__(self):\n        pass",
+     "hints": [
+      "Two dicts are enough: customers by business id, sales by sale id.",
+      "A sale stores the **key** of the customer, not its city.",
+      "When the real customer arrives, update the existing member and keep its key."
+     ],
+     "tests": [
+      {
+       "name": "customers first",
+       "code": "w = Warehouse()\nexpect(w.load_customers([{'id': 'C1', 'name': 'Aziz', 'city': 'Navoi'}, {'id': 'C2', 'name': 'Lola', 'city': 'Khiva'}]), 2, 'new customers')\nexpect(w.load_sales([{'sale_id': 1, 'customer_id': 'C2', 'amount': 50}]), 1, 'new sales')\nexpect(w.revenue_by_city(), {'Khiva': 50}, 'revenue')"
+      },
+      {
+       "name": "inferred member",
+       "code": "w = Warehouse()\nw.load_sales([{'sale_id': 1, 'customer_id': 'C9', 'amount': 70}])\nexpect(w.customer('C9'), {'key': 1, 'id': 'C9', 'name': 'inferred C9', 'city': None, 'inferred': True}, 'placeholder')\nexpect(w.revenue_by_city(), {'unknown': 70}, 'revenue before')\nexpect(w.load_customers([{'id': 'C9', 'name': 'Bek', 'city': 'Navoi'}]), 0, 'new customers')\nexpect(w.customer('C9'), {'key': 1, 'id': 'C9', 'name': 'Bek', 'city': 'Navoi', 'inferred': False}, 'after the real customer arrived')\nexpect(w.revenue_by_city(), {'Navoi': 70}, 'revenue after')"
+      },
+      {
+       "name": "repeated loads",
+       "code": "w = Warehouse()\nrows = [{'sale_id': 1, 'customer_id': 'A', 'amount': 5}, {'sale_id': 1, 'customer_id': 'A', 'amount': 5}]\nexpect((w.load_sales(rows), w.load_sales(rows)), (1, 0), 'new sales in two runs')\nexpect(w.revenue_by_city(), {'unknown': 5}, 'revenue')"
+      },
+      {
+       "name": "sales without a customer",
+       "code": "w = Warehouse()\nw.load_sales([{'sale_id': 1, 'customer_id': None, 'amount': 3}])\nexpect((w.customer(None), w.revenue_by_city()), (None, {'unknown': 3}), '(customer, revenue)')"
+      },
+      {
+       "name": "keys and updates",
+       "code": "w = Warehouse()\nw.load_customers([{'id': 'A', 'name': 'x', 'city': 'p'}]); w.load_sales([{'sale_id': 1, 'customer_id': 'B', 'amount': 1}]); w.load_customers([{'id': 'C', 'name': 'z', 'city': 'q'}, {'id': 'A', 'name': 'x2', 'city': 'q'}])\nexpect([w.customer(i)['key'] for i in 'ABC'], [1, 2, 3], 'keys')\nexpect(w.customer('A')['name'], 'x2', 'updated name')"
+      },
+      {
+       "name": "sorted cities",
+       "code": "w = Warehouse()\nw.load_customers([{'id': i, 'name': 'n', 'city': c} for i, c in enumerate(['z', 'a', 'z'])])\nw.load_sales([{'sale_id': i, 'customer_id': i, 'amount': 1} for i in range(3)])\nexpect(list(w.revenue_by_city().items()), [('a', 1), ('z', 2)], 'revenue')"
+      }
+     ],
+     "solution": "from collections import defaultdict\n\nUNKNOWN_KEY = -1\n\n\nclass Warehouse:\n    def __init__(self):\n        self._customers = {}          # business id -> member\n        self._by_key = {}             # surrogate key -> member\n        self._sales = {}              # sale id -> (customer key, amount)\n\n    def _add_customer(self, id_, name, city, inferred):\n        member = {\"key\": len(self._customers) + 1, \"id\": id_, \"name\": name, \"city\": city, \"inferred\": inferred}\n        self._customers[id_] = member\n        self._by_key[member[\"key\"]] = member\n        return member\n\n    def load_customers(self, rows):\n        before = len(self._customers)\n        for row in rows:\n            member = self._customers.get(row[\"id\"])\n            if member is None:\n                self._add_customer(row[\"id\"], row[\"name\"], row[\"city\"], inferred=False)\n            else:\n                member.update(name=row[\"name\"], city=row[\"city\"], inferred=False)\n        return len(self._customers) - before\n\n    def load_sales(self, rows):\n        before = len(self._sales)\n        for row in rows:\n            if row[\"sale_id\"] in self._sales:\n                continue\n            id_ = row[\"customer_id\"]\n            if id_ is None:\n                key = UNKNOWN_KEY\n            else:\n                member = self._customers.get(id_) or self._add_customer(id_, f\"inferred {id_}\", None, inferred=True)\n                key = member[\"key\"]\n            self._sales[row[\"sale_id\"]] = (key, row[\"amount\"])\n        return len(self._sales) - before\n\n    def customer(self, id_):\n        member = self._customers.get(id_)\n        return dict(member) if member else None\n\n    def revenue_by_city(self):\n        revenue = defaultdict(int)\n        for key, amount in self._sales.values():\n            member = self._by_key.get(key)\n            revenue[(member[\"city\"] if member else None) or \"unknown\"] += amount\n        return dict(sorted(revenue.items()))",
+     "explain": "Because the fact stores the surrogate key and not the city, filling in the placeholder later corrects all old sales at once: no fact row has to be touched. That is the practical value of surrogate keys. Rejecting the early sale, or attaching it to -1 forever, would lose information."
+    }
+   ]
+  }
+ ]
+}

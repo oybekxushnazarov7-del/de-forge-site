@@ -129,9 +129,9 @@
   /* =====================================================================  SQL  */
   const sql = (DF.sql = {});
 
-  sql.run = async function (text, setup) {
+  sql.run = async function (text, setup, tx) {
     const full = setup ? setup + "\nGO\n" + text : text;
-    return bridge.exec({ sql: full, tx: "rollback" });
+    return bridge.exec({ sql: full, tx: tx || "rollback" });
   };
 
   /* ---- comparing result sets ---- */
@@ -217,21 +217,37 @@
   sql.lastSet = lastSet;
 
   /* Check a learner script against the task's reference solution, both executed on the learner's server. */
+  /* kinds: "result" (compare the script's last result set), "state" (run check.verify after the script and compare that),
+     "expect" (compare check.verify with fixed expected rows; used by projects). check.tx can be "auto" for transaction tasks. */
+  /* style rules of a task (for example "no OFFSET"), tested on the text without comments and string contents */
+  sql.brokenRules = function (task, text) {
+    const plain = String(text || "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+    return ((task.check && task.check.rules) || []).filter((r) => new RegExp(r.re, "i").test(plain) !== r.need).map((r) => r.msg);
+  };
+
   sql.check = async function (task, text) {
     const c = task.check || {};
-    const tail = c.kind === "state" ? "\nGO\n" + c.verify : "";
-    const mine = await sql.run(text + tail, c.setup);
+    const tail = c.verify ? "\nGO\n" + c.verify : "";
+    const mine = await sql.run((text || "") + tail, c.setup, c.tx);
     if (!mine.ok && mine.error) return { passed: false, stage: "run", mine, error: mine.error };
-    const ref = await sql.run(task.solution + tail, c.setup);
-    if (!ref.ok) return { passed: false, stage: "reference", mine, ref, error: ref.error };
-    const cmp = sql.compare(lastSet(mine), lastSet(ref), { ordered: !!c.ordered, columns: c.kind === "state" ? "any" : c.columns });
-    return { passed: cmp.ok, stage: "compare", mine, ref, cmp };
+    let ref = null, refSet;
+    if (c.kind === "expect") refSet = { columns: c.expected.columns.map((n) => ({ name: n })), rows: c.expected.rows };
+    else {
+      ref = await sql.run(task.solution + tail, c.setup, c.tx);
+      if (!ref.ok) return { passed: false, stage: "reference", mine, ref, error: ref.error };
+      refSet = lastSet(ref);
+    }
+    const cmp = sql.compare(lastSet(mine), refSet, { ordered: !!c.ordered, columns: c.kind === "state" ? "any" : c.columns });
+    if (cmp.ok) {
+      const broken = sql.brokenRules(task, text);
+      if (broken.length) { cmp.ok = false; cmp.problems = broken; cmp.rule = true; }
+    }
+    return { passed: cmp.ok, stage: "compare", mine, ref, refSet, cmp };
   };
 
   sql.expected = async function (task) {
     const c = task.check || {};
-    const tail = c.kind === "state" ? "\nGO\n" + c.verify : "";
-    return sql.run(task.solution + tail, c.setup);
+    return sql.run(task.solution + (c.verify ? "\nGO\n" + c.verify : ""), c.setup, c.tx);
   };
 
   /* ---- practice database ---- */

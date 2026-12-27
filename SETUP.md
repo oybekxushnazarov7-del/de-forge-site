@@ -62,7 +62,14 @@ With the button, GitHub grants the site write access to the learner's public rep
 
 ## Updating the course content
 
-New days arrive as a small set of files. Upload them over the old ones in the `de-forge-site` repository (same folders). Progress is stored per account in Supabase and is not affected. After a content update, open **System check** and run **Verify all tasks** once.
+An update is a zip with the changed files. It never contains `js/config.js`, so your Supabase keys stay as they are.
+
+1. Unzip it. On the `de-forge-site` repository page choose **Add file**, **Upload files**, and drag in **everything inside** the unzipped folder (not the folder itself). Commit.
+2. Wait a minute or two for GitHub Pages, then open the site and press **Ctrl+F5**.
+3. Start the bridge and open **System check**. If the practice database is older than the content, press the button that updates it.
+4. Press **Verify all tasks** once.
+
+Progress is stored per account in Supabase and is not affected. Tables that you created yourself in the schema `lab` are removed when the practice database is rebuilt.
 
 ## Troubleshooting
 

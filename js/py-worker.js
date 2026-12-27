@@ -39,6 +39,51 @@ def expect_raises(exc_type, fn, *args, **kwargs):
         raise __ForgeFail('expected ' + exc_type.__name__ + ', but got ' + type(e).__name__ + ': ' + str(e))
     raise __ForgeFail('expected ' + exc_type.__name__ + ' to be raised, but nothing was raised')
 
+def run_async(coro):
+    """Test helper: runs a coroutine on an event loop with a simulated clock, so sleeping costs no real time.
+    Returns (result, simulated seconds)."""
+    import asyncio
+    from asyncio import base_events, events
+
+    class _Clock:
+        def select(self, timeout):
+            if timeout is None:
+                expect_true(False, 'the program waits forever: nothing is left to run and no timer is set')
+            if timeout > 0:
+                loop._now += timeout
+            return []
+
+    class _Loop(base_events.BaseEventLoop):
+        def __init__(self):
+            super().__init__()
+            self._now = 0.0
+            self._clock_resolution = 1e-9
+            self._selector = _Clock()
+
+        def time(self):
+            return self._now
+
+        def _process_events(self, event_list):
+            pass
+
+        def _write_to_self(self):
+            pass
+
+    outer = events._get_running_loop()
+    events._set_running_loop(None)
+    loop = _Loop()
+    loop.set_exception_handler(lambda lp, ctx: None)
+    try:
+        result = loop.run_until_complete(coro)
+        elapsed = round(loop.time(), 6)
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        loop.run_until_complete(asyncio.sleep(0))
+        return result, elapsed
+    finally:
+        loop.close()
+        events._set_running_loop(outer)
+
 def __forge_tb(exc, fname):
     lines = []
     for fr in traceback.extract_tb(exc.__traceback__):
@@ -60,7 +105,7 @@ def __forge_run(code, tests_json, files_json):
     res = {'error': None, 'tests': [], 'stdout': ''}
     work = tempfile.mkdtemp(prefix='forge_')
     old_cwd, old_out, old_err = os.getcwd(), sys.stdout, sys.stderr
-    ns = {'__name__': '__main__', 'expect': expect, 'expect_true': expect_true, 'expect_raises': expect_raises}
+    ns = {'__name__': '__main__', 'expect': expect, 'expect_true': expect_true, 'expect_raises': expect_raises, 'run_async': run_async}
     try:
         os.chdir(work)
         for name, content in files.items():

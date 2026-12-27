@@ -322,6 +322,29 @@
       "kind": "result",
       "ordered": true
      }
+    },
+    {
+     "id": "d01-s15",
+     "type": "sql",
+     "title": "The promo report that forgets people",
+     "topic": "comparisons with NULL",
+     "brief": "Fix a filter that silently drops rows without a value.",
+     "minutes": 5,
+     "level": 2,
+     "ticket": "The team wants all orders of **1 June 2026** that did **not** use the promo code `FREESHIP`. The query in the editor returns only a few rows. Orders without any promo code are missing, although they did not use `FREESHIP` either.\n\nFix it. Columns: `order_id`, `promo_code`, sorted by `order_id`.",
+     "starter": "SELECT order_id, promo_code\nFROM market.orders\nWHERE order_date >= '20260601'\n  AND order_date <  '20260602'\n  AND promo_code <> 'FREESHIP'\nORDER BY order_id;",
+     "hints": [
+      "Run the query without the last condition and look at the `promo_code` column.",
+      "What is the result of `NULL <> 'FREESHIP'`?",
+      "`(promo_code <> 'FREESHIP' OR promo_code IS NULL)`"
+     ],
+     "solution": "SELECT order_id, promo_code\nFROM market.orders\nWHERE order_date >= '20260601'\n  AND order_date <  '20260602'\n  AND (promo_code <> 'FREESHIP' OR promo_code IS NULL)\nORDER BY order_id;",
+     "explain": "For a missing value, `promo_code <> 'FREESHIP'` is neither true nor false but UNKNOWN, and WHERE keeps only rows that are TRUE. Whenever a column can be NULL, ask yourself what should happen to those rows. Do not forget the brackets around the OR.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     },
+     "kind": "fix"
     }
    ]
   },
@@ -766,6 +789,65 @@
      ],
      "solution": "def chunk(items, size):\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    batches = []\n    for start in range(0, len(items), size):\n        batches.append(items[start:start + size])\n    return batches",
      "explain": "`range(0, len(items), size)` produces the starting index of every batch, and the slice `items[start:start + size]` simply comes back shorter for the last one. You will use this exact function when loading rows into SQL Server in batches."
+    },
+    {
+     "id": "d01-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "What does it print?",
+     "topic": "slices, division, strings",
+     "minutes": 3,
+     "ticket": "A small daily exercise: read the code and predict the output **without running it**. It trains exactly what interviewers do with you on a whiteboard.\n\n```python\nword = \"warehouse\"\nprint(word[:4], word[-5:], len(word))\nprint(\"5\" * 3, 7 // 2, 7 % 2, 7 / 2)\n```",
+     "questions": [
+      {
+       "prompt": "Type the first line of the output.",
+       "type": "value",
+       "accept": [
+        "ware house 9"
+       ],
+       "explain": "`[:4]` takes the first four characters, `[-5:]` the last five."
+      },
+      {
+       "prompt": "Type the second line of the output.",
+       "type": "value",
+       "accept": [
+        "555 3 1 3.5"
+       ],
+       "explain": "`\"5\" * 3` repeats a text. `//` is division without the rest, `%` is the rest, `/` always gives a float."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "intro": "Answer each question aloud, in English, before you turn the card. It feels strange for two days and pays off in the interview.",
+   "tasks": [
+    {
+     "id": "d01-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "In which order does SQL Server logically process a SELECT statement?",
+       "a": "FROM (with joins), WHERE, GROUP BY, HAVING, SELECT, DISTINCT, ORDER BY, TOP or OFFSET. It is not the order in which you write it.\n\nThis explains two common surprises: an alias from the SELECT list cannot be used in WHERE, because WHERE runs earlier, but it can be used in ORDER BY, which runs later.",
+       "topic": "select"
+      },
+      {
+       "q": "What is NULL, and how do you filter for it?",
+       "a": "NULL means \"unknown\" or \"not there\". It is not zero and not an empty text. Every comparison with NULL gives UNKNOWN, even `NULL = NULL`, and WHERE keeps only rows that are TRUE.\n\nSo I use `IS NULL` and `IS NOT NULL`, and `ISNULL` or `COALESCE` to replace it. `<>` never finds rows with NULL, which is a classic source of missing rows.",
+       "topic": "null"
+      },
+      {
+       "q": "What is the difference between VARCHAR and NVARCHAR?",
+       "a": "`VARCHAR` stores one byte per character in the code page of the database, `NVARCHAR` stores Unicode with two bytes, so it can hold Cyrillic, Uzbek letters with special apostrophes, or emoji. Text constants for it need the prefix: `N'Ўзбекистон'`.\n\nI use NVARCHAR for names and free text of people, and VARCHAR for technical codes such as a status or an e-mail address.",
+       "topic": "types"
+      }
+     ]
     }
    ]
   },

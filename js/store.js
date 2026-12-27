@@ -112,8 +112,11 @@
     setSync("syncing");
     syncing = (async () => {
       try { await store.pull(); setSync("ok"); await store.push(); }
-      catch (e) { setSync("error", describe(e)); }
-      finally { syncing = null; }
+      catch (e) {
+        setSync("error", describe(e));
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => store.syncNow(), 20000);
+      } finally { syncing = null; }
     })();
     return syncing;
   };
@@ -177,7 +180,10 @@
       if (document.visibilityState === "hidden") { saveLocal.flush(); store.push(); }
       else if (!store.sync.last || Date.now() - store.sync.last > 30000) store.syncNow();
     });
-    window.addEventListener("online", () => store.syncNow());
+    window.addEventListener("online", async () => {
+      if (syncing) await syncing;                       // an attempt that started offline may still be failing
+      if (store.sync.state !== "ok" || Object.keys(store.rows).some((id) => store.rows[id].x)) store.syncNow();
+    });
     window.addEventListener("pagehide", () => saveLocal.flush());
     setInterval(() => { if (document.visibilityState === "visible" && store.user) store.syncNow(); }, 90000);
   };

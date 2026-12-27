@@ -1,0 +1,624 @@
+{
+ "id": "d10",
+ "title": "Programmable SQL and pandas II",
+ "intro": "Queries become building blocks: views, procedures and functions with proper error handling. In pandas you clean real dirt and learn to think in whole columns.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: views, procedures, errors",
+   "cheat": "```\nCREATE OR ALTER VIEW lab.v_name AS SELECT ...;                    -- a stored query\nGO\nCREATE OR ALTER PROCEDURE lab.do_it @id INT, @n INT = 10          -- = 10 makes it optional\nAS\nBEGIN\n    SET NOCOUNT ON;\n    IF @n < 1 THROW 50001, 'n must be positive', 1;\n    SELECT TOP (@n) ... WHERE id = @id;\nEND;\nGO\nEXEC lab.do_it @id = 7, @n = 3;\n\nCREATE OR ALTER FUNCTION lab.f_orders (@customer_id INT)          -- inline table function: a view with parameters\nRETURNS TABLE AS RETURN (SELECT ... WHERE customer_id = @customer_id);\n\nBEGIN TRY\n    ...\nEND TRY\nBEGIN CATCH\n    IF @@TRANCOUNT > 0 ROLLBACK;\n    THROW;                                                          -- pass the error on\nEND CATCH;\n\nDECLARE @sql NVARCHAR(MAX) = N'SELECT ... WHERE name = @name';     -- dynamic SQL with a parameter\nEXEC sys.sp_executesql @sql, N'@name NVARCHAR(50)', @name = @name;\n```\n\n- `CREATE VIEW`, `PROCEDURE` and `FUNCTION` must be the first statement of a batch, so put `GO` before and after.\n- In `CATCH`: `ERROR_NUMBER()`, `ERROR_MESSAGE()`, `ERROR_PROCEDURE()`, `ERROR_LINE()`.\n- Never glue values into dynamic SQL. Pass them as parameters. For names of columns and tables, use a fixed list or `QUOTENAME`.\n- Scalar functions on big tables can be slow, because they may run once per row. Prefer inline table functions.\n- All objects in these tasks go into the schema `lab`; the site rolls everything back after the check.",
+   "tasks": [
+    {
+     "id": "d10-s01",
+     "type": "sql",
+     "title": "A view for order totals",
+     "topic": "CREATE VIEW",
+     "brief": "Store a useful query under a name.",
+     "minutes": 8,
+     "level": 1,
+     "ticket": "The order total is calculated again and again in every report. Create a view **`lab.v_order_totals`** with one row per order:\n\n- `order_id`, `customer_id`, `order_date`, `status`\n- `items`: number of order lines\n- `total`: sum of `quantity * unit_price * (100 - discount_pct) / 100`\n\nThe check reads from your view.",
+     "starter": "CREATE OR ALTER VIEW lab.v_order_totals\nAS\n-- your query",
+     "hints": [
+      "Write the SELECT first.",
+      "Then put `CREATE OR ALTER VIEW lab.v_order_totals AS` in front of it."
+     ],
+     "solution": "CREATE OR ALTER VIEW lab.v_order_totals\nAS\nSELECT o.order_id,\n       o.customer_id,\n       o.order_date,\n       o.status,\n       COUNT(*) AS items,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nGROUP BY o.order_id, o.customer_id, o.order_date, o.status;",
+     "explain": "A normal view stores the query, not the data: every use runs the query again. Its value is one definition of \"total\" for everybody. `CREATE OR ALTER` lets you run the script again and again. An ORDER BY does not belong in a view; the reader sorts.",
+     "pg": "`CREATE OR REPLACE VIEW ...`. PostgreSQL also has materialized views, which store the result until you refresh them.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT order_id, customer_id, order_date, status, items, total FROM lab.v_order_totals WHERE order_id BETWEEN 100 AND 160 ORDER BY order_id;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s02",
+     "type": "sql",
+     "title": "A procedure with a default",
+     "topic": "stored procedures, parameters",
+     "brief": "Top customers of a region, as a reusable procedure.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Create the procedure **`lab.top_customers`** with the parameters `@region_id INT` and `@n INT` with the default **5**. It returns the customers of the region with the most orders:\n\n- `customer_id`, `full_name` (first and last name with a space), `orders`\n- most orders first, then `customer_id`; only customers with at least one order\n\nThe check calls it once with and once without `@n`.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.top_customers\n    @region_id INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "`@n INT = 5` makes the parameter optional.",
+      "`SELECT TOP (@n) ...`"
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.top_customers\n    @region_id INT,\n    @n INT = 5\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    SELECT TOP (@n)\n           c.customer_id,\n           CONCAT(c.first_name, ' ', c.last_name) AS full_name,\n           COUNT(*) AS orders\n    FROM core.customers AS c\n    JOIN market.orders AS o ON o.customer_id = c.customer_id\n    WHERE c.region_id = @region_id\n    GROUP BY c.customer_id, c.first_name, c.last_name\n    ORDER BY COUNT(*) DESC, c.customer_id;\nEND;",
+     "explain": "`SET NOCOUNT ON` suppresses the \"n rows affected\" messages, which can confuse client programs. `TOP (@n)` accepts a variable in brackets. Procedures give applications a stable interface: the tables behind it may change.",
+     "pg": "PostgreSQL uses functions for this: `CREATE FUNCTION top_customers(p_region int, p_n int DEFAULT 5) RETURNS TABLE (...) LANGUAGE sql AS $$ ... $$`.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #r (step INT NOT NULL DEFAULT 1, customer_id INT, full_name NVARCHAR(120), orders INT);\nINSERT INTO #r (customer_id, full_name, orders) EXEC lab.top_customers @region_id = 9;\nUPDATE #r SET step = 0;\nINSERT INTO #r (customer_id, full_name, orders) EXEC lab.top_customers @region_id = 4, @n = 3;\nSELECT step, customer_id, full_name, orders FROM #r ORDER BY step, orders DESC, customer_id;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s03",
+     "type": "sql",
+     "title": "A view with parameters",
+     "topic": "inline table-valued function",
+     "brief": "Orders of one customer in a period, usable in FROM.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Create the inline function **`lab.customer_orders`** with the parameters `@customer_id INT`, `@from DATE`, `@to DATE`. It returns the orders of the customer with `order_date` from `@from` (included) up to `@to` (**not** included):\n\n- `order_id`, `order_date`, `status`\n\nThe check calls it directly and for several customers with `CROSS APPLY`.",
+     "starter": "CREATE OR ALTER FUNCTION lab.customer_orders\n(\n    @customer_id INT,\n    @from DATE,\n    @to DATE\n)\nRETURNS TABLE\nAS\nRETURN\n(\n    -- one SELECT\n);",
+     "hints": [
+      "`RETURNS TABLE AS RETURN ( SELECT ... )`, without BEGIN and END.",
+      "Half-open range: `>= @from AND < @to`."
+     ],
+     "solution": "CREATE OR ALTER FUNCTION lab.customer_orders\n(\n    @customer_id INT,\n    @from DATE,\n    @to DATE\n)\nRETURNS TABLE\nAS\nRETURN\n(\n    SELECT order_id, order_date, status\n    FROM market.orders\n    WHERE customer_id = @customer_id\n      AND order_date >= @from\n      AND order_date <  @to\n);",
+     "explain": "An inline function is a single SELECT with parameters. SQL Server unfolds it into the calling query like a view, so indexes are used normally. `CROSS APPLY` calls it once for every row on the left; you will use APPLY a lot on day 15.",
+     "pg": "`CREATE FUNCTION customer_orders(...) RETURNS TABLE (...) LANGUAGE sql STABLE AS $$ SELECT ... $$`, called with `CROSS JOIN LATERAL`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT c.customer_id, x.order_id, x.order_date, x.status\nFROM core.customers AS c\nCROSS APPLY lab.customer_orders(c.customer_id, '20260301', '20260401') AS x\nWHERE c.customer_id IN (340, 387, 500, 559)\nORDER BY c.customer_id, x.order_id;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s04",
+     "type": "sql",
+     "title": "One definition of net price",
+     "topic": "scalar function",
+     "brief": "A small function for a calculation used everywhere.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Create the scalar function **`lab.line_total`** with the parameters `@quantity INT`, `@unit_price DECIMAL(12,2)`, `@discount_pct DECIMAL(5,2)`. It returns `DECIMAL(18,2)`:\n\n`quantity * unit_price * (100 - discount) / 100`, where a missing discount (NULL) counts as 0.",
+     "starter": "CREATE OR ALTER FUNCTION lab.line_total\n(\n    @quantity INT,\n    @unit_price DECIMAL(12,2),\n    @discount_pct DECIMAL(5,2)\n)\nRETURNS DECIMAL(18,2)\nAS\nBEGIN\n    RETURN 0;\nEND;",
+     "hints": [
+      "Shape: `RETURNS DECIMAL(18,2) AS BEGIN RETURN ...; END`",
+      "Replace NULL inside the formula."
+     ],
+     "solution": "CREATE OR ALTER FUNCTION lab.line_total\n(\n    @quantity INT,\n    @unit_price DECIMAL(12,2),\n    @discount_pct DECIMAL(5,2)\n)\nRETURNS DECIMAL(18,2)\nAS\nBEGIN\n    RETURN @quantity * @unit_price * (100 - ISNULL(@discount_pct, 0)) / 100;\nEND;",
+     "explain": "Scalar functions keep a formula in one place, but they have a price: traditionally SQL Server runs them row by row and does not parallelise the query. Since 2019 simple ones like this can be inlined. In a warehouse, it is usual to store the result as a column instead of calculating it in every report.",
+     "pg": "`CREATE FUNCTION line_total(q int, p numeric, d numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ ... $$`",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT order_item_id,\n       lab.line_total(quantity, unit_price, discount_pct) AS total,\n       lab.line_total(quantity, unit_price, NULL) AS total_without_discount\nFROM market.order_items\nWHERE order_item_id BETWEEN 1 AND 30\nORDER BY order_item_id;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s05",
+     "type": "sql",
+     "title": "A procedure that refuses nonsense",
+     "topic": "validation, THROW, IF EXISTS",
+     "brief": "Change a price only when the input makes sense.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#prices (product_id, price)` holds the products 1 to 20. Create the procedure **`lab.set_price`** with `@product_id INT` and `@price DECIMAL(12,2)`:\n\n- price is NULL, 0 or negative: `THROW 50001, 'price must be positive', 1`\n- unknown product: `THROW 50002, 'unknown product', 1`\n- otherwise update the price in `#prices`\n\nThe check calls it with good and bad values and compares the error numbers and the final prices.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.set_price\n    @product_id INT,\n    @price DECIMAL(12,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Check the bad cases first, one IF each.",
+      "`NULL <= 0` is not true. Test for NULL separately.",
+      "`IF NOT EXISTS (SELECT 1 FROM #prices WHERE ...)`"
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.set_price\n    @product_id INT,\n    @price DECIMAL(12,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    IF @price IS NULL OR @price <= 0\n        THROW 50001, 'price must be positive', 1;\n\n    IF NOT EXISTS (SELECT 1 FROM #prices WHERE product_id = @product_id)\n        THROW 50002, 'unknown product', 1;\n\n    UPDATE #prices\n    SET price = @price\n    WHERE product_id = @product_id;\nEND;",
+     "explain": "Fail early and clearly. `@price <= 0` alone is not enough: for NULL the comparison is unknown, the IF is skipped, and a NULL price slips through. `THROW` ends the procedure at once. Without the second check, an unknown id would update zero rows and look like a success.",
+     "pg": "In PL/pgSQL: `RAISE EXCEPTION 'unknown product' USING ERRCODE = 'P0002';`",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY EXEC lab.set_price 3, 150000; INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.set_price 4, 0; INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.set_price 5, NULL; INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.set_price 999, 100; INSERT INTO #log VALUES (4, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (4, ERROR_NUMBER()); END CATCH;\nSELECT 'step ' + CAST(step AS VARCHAR(5)) AS what, CAST(error_no AS DECIMAL(14,2)) AS result FROM #log\nUNION ALL\nSELECT 'price ' + CAST(product_id AS VARCHAR(5)), price FROM #prices WHERE product_id IN (3, 4, 5)\nORDER BY what;",
+      "setup": "SELECT product_id, price INTO #prices FROM market.products WHERE product_id <= 20;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s06",
+     "type": "sql",
+     "title": "Catch it and write it down",
+     "topic": "TRY ... CATCH, error logging",
+     "brief": "Survive a failing statement and log the reason.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#target (id INT PRIMARY KEY, amount DECIMAL(12,2))` already contains some rows. `#incoming (id, amount)` holds new rows, one of which has an existing id, so a plain INSERT fails. `#errors (error_no INT, step_name VARCHAR(30))` is empty.\n\nWrite a script that\n\n1. tries to insert **all** rows of `#incoming` into `#target` in one statement\n2. if that fails, logs `ERROR_NUMBER()` with the step name `insert all` into `#errors`\n3. and then inserts only the rows whose id is **not yet** in `#target`\n\nThe script must finish without an error.",
+     "starter": "-- TRY, CATCH, log, try again",
+     "hints": [
+      "`BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH`",
+      "Inside CATCH, `ERROR_NUMBER()` tells what happened.",
+      "The second INSERT needs `NOT EXISTS`."
+     ],
+     "solution": "BEGIN TRY\n    INSERT INTO #target (id, amount)\n    SELECT id, amount\n    FROM #incoming;\nEND TRY\nBEGIN CATCH\n    INSERT INTO #errors (error_no, step_name)\n    VALUES (ERROR_NUMBER(), 'insert all');\n\n    INSERT INTO #target (id, amount)\n    SELECT i.id, i.amount\n    FROM #incoming AS i\n    WHERE NOT EXISTS (SELECT 1 FROM #target AS t WHERE t.id = i.id);\nEND CATCH;",
+     "explain": "A single INSERT is atomic: one duplicate key (error 2627) and none of the rows arrive, so there is nothing to clean up before the second attempt. In real loads you would write the message, the procedure and the time as well, and usually pass the error on with `THROW`, so that the scheduler sees a failed job.",
+     "pg": "`INSERT ... ON CONFLICT (id) DO NOTHING` solves this case without an error. For logging, PL/pgSQL has `BEGIN ... EXCEPTION WHEN unique_violation THEN ... END`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT 'row' AS kind, id AS a, amount AS b, CAST(NULL AS VARCHAR(30)) AS c FROM #target\nUNION ALL\nSELECT 'error', error_no, 0, step_name FROM #errors\nORDER BY kind, a;",
+      "setup": "CREATE TABLE #target (id INT NOT NULL PRIMARY KEY, amount DECIMAL(12,2) NOT NULL);\nINSERT INTO #target (id, amount) VALUES (1, 100), (2, 200), (3, 300);\nCREATE TABLE #incoming (id INT NOT NULL, amount DECIMAL(12,2) NOT NULL);\nINSERT INTO #incoming (id, amount) VALUES (4, 400), (2, 999), (5, 500);\nCREATE TABLE #errors (error_no INT NOT NULL, step_name VARCHAR(30) NOT NULL);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The search that G'aniyev broke",
+     "topic": "dynamic SQL, parameters, SQL injection",
+     "brief": "Fix a procedure that glues user input into SQL.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "`lab.find_customers` works for `Karimov` and crashes for `G'aniyev`. Somebody could even send SQL commands instead of a name.\n\nFix the procedure: keep it **dynamic SQL**, but pass the name as a **parameter** with `sys.sp_executesql`. It returns `customer_id`, `first_name`, `last_name` of customers with that last name, sorted by `customer_id`.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.find_customers\n    @name NVARCHAR(50)\nAS\nBEGIN\n    SET NOCOUNT ON;\n    DECLARE @sql NVARCHAR(MAX) = N'\n        SELECT customer_id, first_name, last_name\n        FROM core.customers\n        WHERE last_name = N''' + @name + N'''\n        ORDER BY customer_id;';\n\n    EXEC (@sql);\nEND;",
+     "hints": [
+      "Where exactly does the apostrophe end the string?",
+      "Write `WHERE last_name = @name` inside the SQL text.",
+      "`EXEC sys.sp_executesql @sql, N'@name NVARCHAR(50)', @name = @name;`"
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.find_customers\n    @name NVARCHAR(50)\nAS\nBEGIN\n    SET NOCOUNT ON;\n    DECLARE @sql NVARCHAR(MAX) = N'\n        SELECT customer_id, first_name, last_name\n        FROM core.customers\n        WHERE last_name = @name\n        ORDER BY customer_id;';\n\n    EXEC sys.sp_executesql @sql, N'@name NVARCHAR(50)', @name = @name;\nEND;",
+     "explain": "Text that is glued together becomes **code**. With the name `x'; DROP TABLE ...; --` the server would run whatever stands there: SQL injection. A parameter always stays a value, quotes included. As a bonus, SQL Server can reuse one plan for all names. The same rule applies to Python: `cursor.execute(\"... = ?\", name)`, never an f-string.",
+     "pg": "`EXECUTE format('SELECT ... WHERE first_name = $1') USING p_name;`",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #found (customer_id INT, first_name NVARCHAR(50), last_name NVARCHAR(50));\nINSERT INTO #found EXEC lab.find_customers N'Karimov';\nINSERT INTO #found EXEC lab.find_customers N'G''aniyev';\nSELECT last_name, COUNT(*) AS n, MIN(customer_id) AS first_id FROM #found GROUP BY last_name ORDER BY last_name;",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Variables and errors",
+     "topic": "SELECT into a variable, TRY ... CATCH",
+     "minutes": 4,
+     "ticket": "```\nDECLARE @x INT = 5;\nSELECT @x = customer_id FROM core.customers WHERE customer_id = -1;\nSELECT @x AS answer;\n```",
+     "questions": [
+      {
+       "prompt": "What is `answer`?",
+       "type": "value",
+       "accept": [
+        "5"
+       ],
+       "explain": "The query finds no row, so no assignment happens and the old value stays. `SET @x = (SELECT ...)` would make it NULL. In loops, this difference hides nasty bugs."
+      },
+      {
+       "prompt": "In a TRY block, the second of three statements fails. What happens next?",
+       "type": "choice",
+       "options": [
+        "Control jumps to CATCH; the third statement does not run",
+        "The third statement runs, then CATCH",
+        "Everything done so far is rolled back automatically"
+       ],
+       "answer": 0,
+       "explain": "TRY ... CATCH does not undo anything by itself. The first statement stays unless you opened a transaction and roll it back in CATCH."
+      },
+      {
+       "prompt": "Which of these can be used in the FROM clause of a query?",
+       "type": "choice",
+       "options": [
+        "An inline table-valued function",
+        "A stored procedure",
+        "A scalar function"
+       ],
+       "answer": 0,
+       "explain": "Procedures are called with EXEC. Their result can be stored with `INSERT INTO ... EXEC`, but not joined directly."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: cleaning with pandas",
+   "cheat": "```\ndf[\"price\"] = pd.to_numeric(df[\"price\"], errors=\"coerce\")          # bad values become NaN\ndf[\"day\"] = pd.to_datetime(df[\"day\"], format=\"%d.%m.%Y\", errors=\"coerce\")\ndf[\"name\"] = df[\"name\"].str.strip().str.lower()                      # .str works on the whole column\ndf[\"phone\"].str.replace(r\"\\D\", \"\", regex=True)\n\ndf.sort_values(\"updated_at\").drop_duplicates(\"id\", keep=\"last\")     # newest version per key\nnp.where(df[\"x\"] > 0, \"plus\", \"minus\")                               # if / else for a column\nnp.select([cond1, cond2], [\"a\", \"b\"], default=\"c\")                   # CASE for a column\n\ndf.melt(id_vars=\"region\", var_name=\"month\", value_name=\"sales\")      # wide to long\ng = df.groupby(\"customer_id\")[\"amount\"]\ng.cumsum()   g.shift(1)   g.rolling(3).mean()   g.transform(\"mean\")   # window functions\n\na.merge(b, on=\"id\", how=\"outer\", indicator=True)                      # _merge: left_only, right_only, both\n```\n\n- `apply(axis=1)` calls Python for every row and is 50 to 500 times slower than column operations. Look for a vectorised way first.\n- `groupby` drops rows with a missing key without a word. Use `dropna=False` or fill the key first.\n- pandas lines up rows by **index**, not by position. After filtering or sorting, `reset_index(drop=True)` avoids surprises.",
+   "tasks": [
+    {
+     "id": "d10-p01",
+     "type": "python",
+     "title": "Numbers that are not numbers",
+     "topic": "to_numeric, string methods, rejects",
+     "brief": "Convert a dirty amount column and separate the bad rows.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Amounts arrive as text: `\"12 500\"`, `\"1,200.50\"`, `\"n/a\"`, `\"\"`. Write `clean_amounts(df)` that returns a tuple `(good, bad)` of DataFrames:\n\n- remove spaces and commas from the column `amount`, then convert it to a number\n- `good`: rows with a valid amount **greater than 0**, with `amount` as float\n- `bad`: all other rows, with their **original** text in `amount`\n- both keep the row order and all columns, with a clean index; the input does not change",
+     "starter": "import pandas as pd\n\n\ndef clean_amounts(df):\n    pass",
+     "hints": [
+      "`df['amount'].str.replace(r'[ ,]', '', regex=True)`",
+      "`pd.to_numeric(text, errors='coerce')`",
+      "Use one boolean mask for `good` and its negation `~mask` for `bad`."
+     ],
+     "tests": [
+      {
+       "name": "good rows",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'id': [1, 2, 3, 4, 5], 'amount': ['12 500', '1,200.50', 'n/a', '', '-5']})\ngood, bad = clean_amounts(df)\nexpect(good.to_dict('records'), [{'id': 1, 'amount': 12500.0}, {'id': 2, 'amount': 1200.5}], 'good')"
+      },
+      {
+       "name": "bad rows keep the original text",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'id': [1, 2, 3, 4, 5], 'amount': ['12 500', '1,200.50', 'n/a', '', '-5']})\ngood, bad = clean_amounts(df)\nexpect(bad.to_dict('records'), [{'id': 3, 'amount': 'n/a'}, {'id': 4, 'amount': ''}, {'id': 5, 'amount': '-5'}], 'bad')"
+      },
+      {
+       "name": "clean index and untouched input",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'id': [1, 2], 'amount': ['x', '7']})\ngood, bad = clean_amounts(df)\nexpect((list(good.index), list(bad.index), list(df['amount'])), ([0], [0], ['x', '7']), '(index of good, index of bad, input)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef clean_amounts(df):\n    text = df[\"amount\"].str.replace(r\"[ ,]\", \"\", regex=True)\n    numbers = pd.to_numeric(text, errors=\"coerce\")\n    ok = numbers > 0\n    good = df[ok].assign(amount=numbers[ok].astype(float)).reset_index(drop=True)\n    bad = df[~ok].reset_index(drop=True)\n    return good, bad",
+     "explain": "`errors=\"coerce\"` turns everything unreadable into NaN, and NaN is never greater than 0, so one condition catches all bad cases. `~ok` is its opposite. Handing the rejects back with their original text is what lets somebody fix the source.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p02",
+     "type": "python",
+     "title": "Three date formats at once",
+     "topic": "to_datetime, combining columns",
+     "brief": "Parse a column with mixed date formats.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Write `parse_dates(series)`. The values are texts like `1990-05-17`, `17.05.1990`, `1990/05/17`, or rubbish. Return a Series of the same length and index with real timestamps, and `NaT` where nothing fits (also for impossible dates such as `31.02.1990`).\n\nDo not loop over the values.",
+     "starter": "import pandas as pd\n\n\ndef parse_dates(series):\n    pass",
+     "hints": [
+      "`pd.to_datetime(series, format='%d.%m.%Y', errors='coerce')` parses one format.",
+      "Fill the gaps of the first result with the second: `a.fillna(b)`."
+     ],
+     "tests": [
+      {
+       "name": "all formats",
+       "code": "import pandas as pd\ns = pd.Series(['1990-05-17', '17.05.1990', '1990/05/17'])\nexpect(list(parse_dates(s).dt.strftime('%Y-%m-%d')), ['1990-05-17'] * 3, 'parsed dates')"
+      },
+      {
+       "name": "rubbish becomes NaT",
+       "code": "import pandas as pd\ns = pd.Series(['unknown', '', None, '31.02.1990', '01.02.2000'])\nexpect(list(parse_dates(s).isna()), [True, True, True, True, False], 'isna()')"
+      },
+      {
+       "name": "day first, not month first",
+       "code": "import pandas as pd\nexpect(parse_dates(pd.Series(['04.03.1968'])).iloc[0].month, 3, 'month of 04.03.1968')"
+      },
+      {
+       "name": "the index is kept",
+       "code": "import pandas as pd\ns = pd.Series(['1990-05-17', 'x'], index=[7, 3])\nexpect(list(parse_dates(s).index), [7, 3], 'index')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef parse_dates(series):\n    result = pd.to_datetime(series, format=\"%Y-%m-%d\", errors=\"coerce\")\n    for fmt in (\"%d.%m.%Y\", \"%Y/%m/%d\"):\n        result = result.fillna(pd.to_datetime(series, format=fmt, errors=\"coerce\"))\n    return result",
+     "explain": "Each pass parses the whole column with one format and leaves NaT for the rest; `fillna` lets the next format fill the holes. Always name the format. If pandas has to guess, `04.03.1968` may become April the 3rd.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p03",
+     "type": "python",
+     "title": "Newest version per key",
+     "topic": "drop_duplicates, tie-breaker",
+     "brief": "The pandas version of ROW_NUMBER = 1.",
+     "minutes": 6,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `latest_versions(df)`. The frame has `feed_id`, `order_id`, `status`, `updated_at` (ISO text). Keep one row per `order_id`: the latest `updated_at`, and for equal times the higher `feed_id`. Sort the result by `order_id`, with a clean index.",
+     "starter": "import pandas as pd\n\n\ndef latest_versions(df):\n    pass",
+     "hints": [
+      "Sort by `updated_at` and `feed_id`.",
+      "`drop_duplicates('order_id', keep='last')`"
+     ],
+     "tests": [
+      {
+       "name": "latest wins",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'feed_id': [1, 2, 3], 'order_id': [9, 5, 9], 'status': ['shipped', 'delivered', 'delivered'], 'updated_at': ['2026-07-01', '2026-07-01', '2026-07-02']})\nexpect(latest_versions(df)[['order_id', 'feed_id']].to_dict('records'), [{'order_id': 5, 'feed_id': 2}, {'order_id': 9, 'feed_id': 3}], 'order_id and feed_id')"
+      },
+      {
+       "name": "order of the rows does not matter",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'feed_id': [3, 1], 'order_id': [9, 9], 'status': ['new', 'old'], 'updated_at': ['2026-07-02', '2026-07-01']})\nexpect(list(latest_versions(df)['status']), ['new'], 'status')"
+      },
+      {
+       "name": "same time: higher feed_id",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'feed_id': [8, 7], 'order_id': [1, 1], 'status': ['a', 'b'], 'updated_at': ['2026-07-01', '2026-07-01']})\nr = latest_versions(df)\nexpect((list(r['feed_id']), list(r.index)), ([8], [0]), '(feed_id, index)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef latest_versions(df):\n    newest_last = df.sort_values([\"updated_at\", \"feed_id\"])\n    return (\n        newest_last.drop_duplicates(\"order_id\", keep=\"last\")\n        .sort_values(\"order_id\")\n        .reset_index(drop=True)\n    )",
+     "explain": "Sort so that the best row comes last, then keep the last one per key. The two sort columns are the ORDER BY of `ROW_NUMBER`, the key is its PARTITION BY.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p04",
+     "type": "python",
+     "title": "CASE for a whole column",
+     "topic": "numpy.select, vectorised conditions",
+     "brief": "Assign segments without a loop or apply.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Write `add_segment(df)`. The frame has `orders` and `revenue`. Return a copy with a new column `segment`:\n\n- `vip`: revenue of 50,000,000 or more\n- `loyal`: otherwise, at least 10 orders\n- `new`: otherwise, exactly 1 order\n- `inactive`: 0 orders\n- `regular`: everybody else\n\nThe rules are tested from top to bottom. Do not use `apply` or a loop.",
+     "starter": "import numpy as np\nimport pandas as pd\n\n\ndef add_segment(df):\n    pass",
+     "hints": [
+      "Build a list of boolean columns and a list of labels.",
+      "`np.select(conditions, labels, default='regular')`"
+     ],
+     "tests": [
+      {
+       "name": "all segments",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'orders': [3, 12, 1, 0, 4], 'revenue': [6e7, 100, 5, 0, 900]})\nexpect(list(add_segment(df)['segment']), ['vip', 'loyal', 'new', 'inactive', 'regular'], 'segment')"
+      },
+      {
+       "name": "first rule wins",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'orders': [1, 50], 'revenue': [5e7, 9e7]})\nexpect(list(add_segment(df)['segment']), ['vip', 'vip'], 'segment')"
+      },
+      {
+       "name": "the input is unchanged",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'orders': [1], 'revenue': [1.0]})\nadd_segment(df)\nexpect(list(df.columns), ['orders', 'revenue'], 'columns of the input')"
+      },
+      {
+       "name": "no apply",
+       "code": "import pandas as pd\ndef forbidden(*a, **k): raise AssertionError('do not use apply')\nold = pd.DataFrame.apply\npd.DataFrame.apply = forbidden\ntry:\n    add_segment(pd.DataFrame({'orders': [1], 'revenue': [1.0]}))\nfinally:\n    pd.DataFrame.apply = old"
+      }
+     ],
+     "solution": "import numpy as np\nimport pandas as pd\n\n\ndef add_segment(df):\n    conditions = [\n        df[\"revenue\"] >= 50_000_000,\n        df[\"orders\"] >= 10,\n        df[\"orders\"] == 1,\n        df[\"orders\"] == 0,\n    ]\n    return df.assign(segment=np.select(conditions, [\"vip\", \"loyal\", \"new\", \"inactive\"], default=\"regular\"))",
+     "explain": "`np.select` is a CASE expression for columns: the first true condition wins. Each condition is calculated once for the whole column in fast compiled code. With a million rows, that is the difference between milliseconds and half a minute.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p05",
+     "type": "python",
+     "kind": "fix",
+     "title": "Totals that do not add up",
+     "topic": "groupby and missing keys",
+     "brief": "Fix a report that loses rows.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Finance noticed that the sum over all regions is smaller than the total revenue. Rows without a region disappear from the report.\n\nFix `revenue_by_region` so that they appear as region `unknown`. Everything else stays: columns `region` and `revenue`, sorted by `region`.",
+     "starter": "import pandas as pd\n\n\ndef revenue_by_region(df):\n    return df.groupby(\"region\", as_index=False).agg(revenue=(\"amount\", \"sum\")).sort_values(\"region\").reset_index(drop=True)",
+     "hints": [
+      "Compare `df['amount'].sum()` with the sum of the result.",
+      "What does `groupby` do with missing keys?",
+      "Fill the region before grouping."
+     ],
+     "tests": [
+      {
+       "name": "missing region appears",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'region': ['Navoi', None, 'Navoi', None], 'amount': [10, 5, 20, 7]})\nexpect(revenue_by_region(df).to_dict('records'), [{'region': 'Navoi', 'revenue': 30}, {'region': 'unknown', 'revenue': 12}], 'revenue_by_region(df)')"
+      },
+      {
+       "name": "nothing missing",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'region': ['b', 'a'], 'amount': [1, 2]})\nexpect(revenue_by_region(df).to_dict('records'), [{'region': 'a', 'revenue': 2}, {'region': 'b', 'revenue': 1}], 'revenue_by_region(df)')"
+      },
+      {
+       "name": "the input is unchanged",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'region': [None], 'amount': [1]})\nrevenue_by_region(df)\nexpect(bool(df['region'].isna().iloc[0]), True, 'is the region of the input still missing')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef revenue_by_region(df):\n    filled = df.assign(region=df[\"region\"].fillna(\"unknown\"))\n    return filled.groupby(\"region\", as_index=False).agg(revenue=(\"amount\", \"sum\")).sort_values(\"region\").reset_index(drop=True)",
+     "explain": "pandas drops missing group keys by default, while SQL shows a NULL group. `dropna=False` keeps them; a readable label is kinder to the reader. A control total (sum before = sum after) in every pipeline finds such losses on the first day.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p06",
+     "type": "python",
+     "title": "Months from columns to rows",
+     "topic": "melt",
+     "brief": "Turn a wide spreadsheet into a long table.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Planning sends targets as a wide table: `region`, `2026-01`, `2026-02`, ... Databases want one row per region and month.\n\nWrite `to_long(df)` that returns the columns `region`, `month`, `target`, without rows where the target is missing, sorted by `region`, then `month`, with a clean index and targets as whole numbers (`int`).",
+     "starter": "import pandas as pd\n\n\ndef to_long(df):\n    pass",
+     "hints": [
+      "`df.melt(id_vars='region', var_name='month', value_name='target')`",
+      "Drop missing targets, then `astype(int)`."
+     ],
+     "tests": [
+      {
+       "name": "wide to long",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'region': ['Navoi', 'Khorezm'], '2026-01': [100, 80], '2026-02': [None, 90]})\nexpect(to_long(df).to_dict('records'), [{'region': 'Khorezm', 'month': '2026-01', 'target': 80}, {'region': 'Khorezm', 'month': '2026-02', 'target': 90}, {'region': 'Navoi', 'month': '2026-01', 'target': 100}], 'to_long(df)')"
+      },
+      {
+       "name": "types and index",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'region': ['a'], '2026-01': [5.0], '2026-02': [None]})\nr = to_long(df)\nexpect((str(r['target'].dtype)[:3], list(r.index)), ('int', [0]), '(type of target, index)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef to_long(df):\n    long = df.melt(id_vars=\"region\", var_name=\"month\", value_name=\"target\")\n    long = long.dropna(subset=[\"target\"]).astype({\"target\": int})\n    return long.sort_values([\"region\", \"month\"]).reset_index(drop=True)",
+     "explain": "`melt` is the opposite of a pivot. People like wide tables, databases like long ones: a new month becomes new rows, not a new column. Convert to `int` only after the missing values are gone, because `int` columns cannot hold NaN.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-p07",
+     "type": "python",
+     "title": "Window functions in pandas",
+     "topic": "cumsum, shift, transform per group",
+     "brief": "Running total, previous value and share per customer.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `enrich(df)`. The frame has `customer_id`, `order_date` (ISO text) and `amount`. Return it sorted by `customer_id`, then `order_date`, with a clean index and these new columns, each calculated **per customer**:\n\n- `order_no`: 1, 2, 3 ...\n- `running_total`: sum of `amount` so far\n- `diff_prev`: amount minus the previous amount, 0 for the first order\n- `share_pct`: share of this order in the customer's total, in percent, 1 decimal",
+     "starter": "import pandas as pd\n\n\ndef enrich(df):\n    pass",
+     "hints": [
+      "Sort first; all these functions use the row order.",
+      "Create the grouped object once: `amounts = out.groupby('customer_id')['amount']`.",
+      "`shift(1)` gives the previous value, missing for the first row."
+     ],
+     "tests": [
+      {
+       "name": "one customer",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'customer_id': [1, 1, 1], 'order_date': ['2026-01-03', '2026-01-01', '2026-01-02'], 'amount': [50.0, 100.0, 50.0]})\nr = enrich(df)\nexpect(r[['order_no', 'running_total', 'diff_prev', 'share_pct']].to_dict('list'), {'order_no': [1, 2, 3], 'running_total': [100.0, 150.0, 200.0], 'diff_prev': [0.0, -50.0, 0.0], 'share_pct': [50.0, 25.0, 25.0]}, 'new columns')"
+      },
+      {
+       "name": "customers do not mix",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'customer_id': [2, 1, 2], 'order_date': ['2026-01-01', '2026-01-05', '2026-01-09'], 'amount': [10.0, 99.0, 30.0]})\nr = enrich(df)\nexpect((list(r['customer_id']), list(r['running_total']), list(r['diff_prev'])), ([1, 2, 2], [99.0, 10.0, 40.0], [0.0, 0.0, 20.0]), '(customer_id, running_total, diff_prev)')"
+      },
+      {
+       "name": "clean index",
+       "code": "import pandas as pd\ndf = pd.DataFrame({'customer_id': [2, 1], 'order_date': ['a', 'b'], 'amount': [1.0, 2.0]})\nexpect(list(enrich(df).index), [0, 1], 'index')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef enrich(df):\n    out = df.sort_values([\"customer_id\", \"order_date\"]).reset_index(drop=True)\n    amounts = out.groupby(\"customer_id\")[\"amount\"]\n    out[\"order_no\"] = amounts.cumcount() + 1\n    out[\"running_total\"] = amounts.cumsum()\n    out[\"diff_prev\"] = (out[\"amount\"] - amounts.shift(1)).fillna(0)\n    out[\"share_pct\"] = (100 * out[\"amount\"] / amounts.transform(\"sum\")).round(1)\n    return out",
+     "explain": "`cumcount` is ROW_NUMBER, `cumsum` the running SUM, `shift(1)` LAG, and `transform(\"sum\")` the SUM without ORDER BY. All of them return one value per row and respect the groups. Knowing these four pairs lets you move freely between SQL and pandas.",
+     "packages": [
+      "pandas"
+     ]
+    },
+    {
+     "id": "d10-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Index alignment",
+     "topic": "index, vectorised addition",
+     "minutes": 3,
+     "ticket": "```python\nimport pandas as pd\na = pd.Series([1, 2, 3])\nb = pd.Series([10, 20, 30], index=[1, 2, 3])\nprint((a + b).fillna(0).tolist())\n```",
+     "questions": [
+      {
+       "prompt": "What is printed?",
+       "type": "choice",
+       "options": [
+        "[0.0, 12.0, 23.0, 0.0]",
+        "[11, 22, 33]",
+        "[11.0, 22.0, 33.0, 0.0]"
+       ],
+       "answer": 0,
+       "explain": "pandas adds values with the same **index label**: 1 with 1, 2 with 2. The labels 0 and 3 exist only on one side and become NaN, here filled with 0. This is why a column assigned from another, differently sorted frame may look shuffled."
+      },
+      {
+       "prompt": "Which line is the slowest on a million rows?",
+       "type": "choice",
+       "options": [
+        "df.apply(lambda r: r[\"qty\"] * r[\"price\"], axis=1)",
+        "df[\"qty\"] * df[\"price\"]",
+        "df.eval(\"qty * price\")"
+       ],
+       "answer": 0,
+       "explain": "`apply(axis=1)` builds a Series object and calls a Python function for each row. The other two run in compiled code."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d10-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between a view, a stored procedure and a function?",
+       "a": "A **view** is a stored query; I select from it like from a table, and it has no parameters. An **inline table function** is a view with parameters and can be used in FROM and with APPLY. A **stored procedure** is a program: it may change data, use transactions and several statements, and is called with EXEC, not inside a SELECT.\n\nA scalar function returns one value and can be slow when it runs for every row.",
+       "topic": "programmable sql"
+      },
+      {
+       "q": "What is SQL injection, and how do you prevent it?",
+       "a": "It happens when user input is concatenated into SQL text. Input like `x' OR 1=1 --` then changes the meaning of the query and may read or delete data.\n\nThe cure is parameters: `sp_executesql` with a parameter list in T-SQL, `cursor.execute(sql, params)` in Python. For things that cannot be parameters, such as a column name, I check against a fixed list and use `QUOTENAME`. In addition, the application user gets only the rights it needs.",
+       "topic": "security"
+      },
+      {
+       "q": "What does idempotent mean for a data load?",
+       "a": "Running it twice gives the same result as running it once. That matters because jobs are restarted after failures, often by a scheduler.\n\nTypical ways: delete and insert the affected day or partition in one transaction, or upsert by a business key. A plain INSERT is not idempotent, because the second run creates duplicates.",
+       "topic": "etl"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d10-b01",
+     "type": "sql",
+     "title": "A daily load that can run twice",
+     "topic": "idempotent procedure, transaction, logging",
+     "brief": "Refresh one day of a summary table safely.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "Two empty tables are ready:\n\n```\nlab.daily_sales (sales_date DATE, category_id INT, items INT, revenue DECIMAL(18,2), PRIMARY KEY (sales_date, category_id))\nlab.load_log    (log_id INT IDENTITY, sales_date DATE, rows_loaded INT)\n```\n\nCreate the procedure **`lab.load_daily_sales`** with the parameter `@day DATE`. For **delivered** orders placed on that day, it writes one row per category: `items` (sum of `quantity`) and `revenue` (sum of line totals).\n\n- Running it **again** for the same day must give the same table, without duplicates or errors: delete the day, then insert it\n- DELETE and INSERT stand in one **transaction**; on an error roll back and pass the error on\n- every run adds one row to `lab.load_log` with the number of rows inserted\n- `@day` is NULL: `THROW 50001, 'day is required', 1`",
+     "starter": "CREATE OR ALTER PROCEDURE lab.load_daily_sales\n    @day DATE\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Structure: check the parameter, `BEGIN TRY`, `BEGIN TRANSACTION`, DELETE, INSERT, log, `COMMIT`, `END TRY`, CATCH with ROLLBACK and `THROW`.",
+      "`SET @rows = @@ROWCOUNT;` directly after the INSERT.",
+      "`SELECT @day, p.category_id, SUM(...)`: the parameter can be a column of the SELECT."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.load_daily_sales\n    @day DATE\nAS\nBEGIN\n    SET NOCOUNT ON;\n    DECLARE @rows INT;\n\n    IF @day IS NULL\n        THROW 50001, 'day is required', 1;\n\n    BEGIN TRY\n        BEGIN TRANSACTION;\n\n        DELETE FROM lab.daily_sales\n        WHERE sales_date = @day;\n\n        INSERT INTO lab.daily_sales (sales_date, category_id, items, revenue)\n        SELECT @day,\n               p.category_id,\n               SUM(oi.quantity),\n               SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100)\n        FROM market.orders AS o\n        JOIN market.order_items AS oi ON oi.order_id = o.order_id\n        JOIN market.products AS p ON p.product_id = oi.product_id\n        WHERE o.status = 'delivered'\n          AND o.order_date >= @day\n          AND o.order_date <  DATEADD(DAY, 1, @day)\n        GROUP BY p.category_id;\n\n        SET @rows = @@ROWCOUNT;\n\n        INSERT INTO lab.load_log (sales_date, rows_loaded)\n        VALUES (@day, @rows);\n\n        COMMIT TRANSACTION;\n    END TRY\n    BEGIN CATCH\n        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n        THROW;\n    END CATCH;\nEND;",
+     "explain": "Jobs fail in the middle of the night and are started again. A load is **idempotent** when a second run changes nothing. Delete-and-insert per day is the simplest way to get there, and the transaction makes sure that nobody ever sees the day empty. `@@ROWCOUNT` must be saved in the very next statement, because every statement overwrites it.",
+     "pg": "A PL/pgSQL procedure looks almost the same. In plain SQL: `DELETE` and `INSERT` between `BEGIN` and `COMMIT`.",
+     "check": {
+      "kind": "state",
+      "verify": "EXEC lab.load_daily_sales '20260610';\nEXEC lab.load_daily_sales '20260611';\nEXEC lab.load_daily_sales '20260610';\nEXEC lab.load_daily_sales '20270101';\nSELECT 'sales' AS part, sales_date, category_id AS a, items AS b, revenue AS c FROM lab.daily_sales\nUNION ALL\nSELECT 'log', sales_date, COUNT(*), SUM(rows_loaded), 0 FROM lab.load_log GROUP BY sales_date\nORDER BY part, sales_date, a;",
+      "setup": "CREATE TABLE lab.daily_sales (\n    sales_date DATE NOT NULL,\n    category_id INT NOT NULL,\n    items INT NOT NULL,\n    revenue DECIMAL(18,2) NOT NULL,\n    CONSTRAINT pk_daily_sales PRIMARY KEY (sales_date, category_id)\n);\nCREATE TABLE lab.load_log (\n    log_id INT IDENTITY(1,1) NOT NULL PRIMARY KEY,\n    sales_date DATE NOT NULL,\n    rows_loaded INT NOT NULL\n);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d10-b02",
+     "type": "python",
+     "title": "A cleaning pipeline for customers",
+     "topic": "pandas cleaning, rules, reject report",
+     "brief": "Turn a raw customer frame into a clean one, with reasons for every reject.",
+     "minutes": 22,
+     "level": 3,
+     "ticket": "Write `clean_customers(raw)`. The frame has `raw_id`, `full_name`, `phone`, `email`, `loaded_at` (all text except `raw_id`; missing values possible).\n\nClean:\n\n- `full_name`: spaces squeezed and trimmed, every word capitalized\n- `phone`: keep the digits; 12 digits starting with 998 or exactly 9 digits give `+998` plus 9 digits, otherwise missing\n- `email`: trimmed, lower case; missing if it does not match `something@something.something` without spaces\n\nThen:\n\n- **reject** rows with an empty name (`reason` = `no name`), and rows without a valid phone **and** without a valid e-mail (`reason` = `no contact`). `no name` is checked first\n- among the remaining rows, keep only the **newest** (`loaded_at`, then `raw_id`) row per `phone`. Rows without a phone are all kept\n\nReturn `(clean, rejects)`:\n\n- `clean`: columns `raw_id`, `full_name`, `phone`, `email`, sorted by `raw_id`, clean index\n- `rejects`: columns `raw_id`, `reason`, sorted by `raw_id`, clean index",
+     "starter": "import numpy as np\nimport pandas as pd\n\n\ndef clean_customers(raw):\n    pass",
+     "hints": [
+      "Prepare the cleaned columns first, with `.str` methods.",
+      "`np.select([no_name, no_contact], ['no name', 'no contact'], default='')` gives the reason column.",
+      "`good.duplicated('phone', keep='last')` marks older rows after sorting. Exclude rows without a phone."
+     ],
+     "tests": [
+      {
+       "name": "cleaning",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [1], 'full_name': ['  aziz   KARIMOV '], 'phone': ['998 (90) 123-45-67'], 'email': [' Aziz@Mail.UZ '], 'loaded_at': ['2026-06-01']})\nc, r = clean_customers(raw)\nexpect(c.to_dict('records'), [{'raw_id': 1, 'full_name': 'Aziz Karimov', 'phone': '+998901234567', 'email': 'aziz@mail.uz'}], 'clean')\nexpect(len(r), 0, 'number of rejects')"
+      },
+      {
+       "name": "rejects with reasons",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [3, 1, 2], 'full_name': ['   ', 'Lola S', 'Bek T'], 'phone': [None, '123', None], 'email': [None, 'lola(at)mail.ru', 'bek@mail.ru'], 'loaded_at': ['x', 'x', 'x']})\nc, r = clean_customers(raw)\nexpect(r.to_dict('records'), [{'raw_id': 1, 'reason': 'no contact'}, {'raw_id': 3, 'reason': 'no name'}], 'rejects')\nexpect(list(c['raw_id']), [2], 'raw_id of the clean rows')"
+      },
+      {
+       "name": "newest row per phone",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [1, 2, 3], 'full_name': ['a b', 'a b', 'c d'], 'phone': ['901234567', '+998901234567', '911111111'], 'email': ['old@x.uz', 'new@x.uz', None], 'loaded_at': ['2026-06-02', '2026-06-05', '2026-06-01']})\nc, r = clean_customers(raw)\nexpect(list(zip(c['raw_id'], c['phone'])), [(2, '+998901234567'), (3, '+998911111111')], '(raw_id, phone)')"
+      },
+      {
+       "name": "rows without a phone are all kept",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [1, 2], 'full_name': ['a b', 'c d'], 'phone': ['', None], 'email': ['a@x.uz', 'c@x.uz'], 'loaded_at': ['1', '2']})\nc, r = clean_customers(raw)\nexpect((list(c['raw_id']), int(c['phone'].isna().sum())), ([1, 2], 2), '(raw_id, missing phones)')"
+      },
+      {
+       "name": "missing name",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [1], 'full_name': [None], 'phone': ['901234567'], 'email': [None], 'loaded_at': ['1']})\nexpect(clean_customers(raw)[1].to_dict('records'), [{'raw_id': 1, 'reason': 'no name'}], 'rejects')"
+      },
+      {
+       "name": "columns",
+       "code": "import pandas as pd\nraw = pd.DataFrame({'raw_id': [1], 'full_name': ['a'], 'phone': ['901234567'], 'email': ['a@b.c'], 'loaded_at': ['1']})\nc, r = clean_customers(raw)\nexpect((list(c.columns), list(r.columns)), (['raw_id', 'full_name', 'phone', 'email'], ['raw_id', 'reason']), 'columns')"
+      }
+     ],
+     "solution": "import numpy as np\nimport pandas as pd\n\n\ndef clean_customers(raw):\n    df = raw.copy()\n    df[\"full_name\"] = df[\"full_name\"].fillna(\"\").str.split().str.join(\" \").str.title()\n\n    digits = df[\"phone\"].fillna(\"\").str.replace(r\"\\D\", \"\", regex=True)\n    usable = digits.str.fullmatch(r\"998\\d{9}|\\d{9}\")\n    df[\"phone\"] = (\"+998\" + digits.str[-9:]).where(usable)\n\n    email = df[\"email\"].fillna(\"\").str.strip().str.lower()\n    df[\"email\"] = email.where(email.str.fullmatch(r\"[^@\\s]+@[^@\\s]+\\.[^@\\s]+\"))\n\n    no_name = df[\"full_name\"] == \"\"\n    no_contact = df[\"phone\"].isna() & df[\"email\"].isna()\n    df[\"reason\"] = np.select([no_name, no_contact], [\"no name\", \"no contact\"], default=\"\")\n\n    rejects = df.loc[df[\"reason\"] != \"\", [\"raw_id\", \"reason\"]]\n    good = df[df[\"reason\"] == \"\"].sort_values([\"loaded_at\", \"raw_id\"])\n    older = good[\"phone\"].notna() & good.duplicated(\"phone\", keep=\"last\")\n    clean = good.loc[~older, [\"raw_id\", \"full_name\", \"phone\", \"email\"]]\n    return (\n        clean.sort_values(\"raw_id\").reset_index(drop=True),\n        rejects.sort_values(\"raw_id\").reset_index(drop=True),\n    )",
+     "explain": "Clean column by column, decide with boolean columns, split at the end. `where(condition)` keeps a value or makes it missing. `duplicated` treats missing phones as equal to each other, so they must be excluded, exactly like the NULL group in SQL. Every rejected row leaves with a reason; a pipeline that drops rows silently is a bug with a delay.",
+     "packages": [
+      "pandas"
+     ]
+    }
+   ]
+  }
+ ]
+}

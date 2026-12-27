@@ -278,6 +278,55 @@
       "kind": "result",
       "ordered": true
      }
+    },
+    {
+     "id": "d02-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Count carefully",
+     "topic": "COUNT, AVG and NULL; WHERE versus HAVING",
+     "minutes": 4,
+     "ticket": "A table `t` has one column `amount` with the values **10, 20, NULL, 30, 30**.",
+     "questions": [
+      {
+       "prompt": "`SELECT COUNT(*) FROM t`",
+       "type": "value",
+       "accept": [
+        "5"
+       ],
+       "explain": "It counts rows, whatever they contain."
+      },
+      {
+       "prompt": "`SELECT COUNT(DISTINCT amount) FROM t`",
+       "type": "value",
+       "accept": [
+        "3"
+       ],
+       "explain": "10, 20 and 30. NULL is not counted."
+      },
+      {
+       "prompt": "`SELECT AVG(amount * 1.0) FROM t` as a number with one or more decimals",
+       "type": "value",
+       "accept": [
+        "22.5",
+        "22.50",
+        "22.500000"
+       ],
+       "explain": "90 divided by 4 known values. The NULL counts neither above nor below the line."
+      },
+      {
+       "prompt": "You want only customers with more than 5 orders. Where does the condition go?",
+       "type": "choice",
+       "options": [
+        "HAVING COUNT(*) > 5",
+        "WHERE COUNT(*) > 5",
+        "ORDER BY COUNT(*) > 5"
+       ],
+       "answer": 0,
+       "explain": "WHERE filters single rows before they are grouped, so the count does not exist yet. HAVING filters the finished groups."
+      }
+     ]
     }
    ]
   },
@@ -647,6 +696,72 @@
      ],
      "solution": "def flatten(orders):\n    rows = []\n    for order in orders:\n        for item in order[\"items\"]:\n            rows.append({\n                \"order_id\": order[\"order_id\"],\n                \"customer_id\": order[\"customer\"][\"id\"],\n                \"sku\": item[\"sku\"],\n                \"qty\": item[\"qty\"],\n                \"line_total\": item[\"qty\"] * item[\"price\"],\n            })\n    return rows",
      "explain": "Flattening changes the grain from one row per order to one row per item, and the parent's fields are repeated on every child row. It is the Python twin of joining orders to order_items. Chained brackets (`order[\"customer\"][\"id\"]`) walk down the nesting one level at a time."
+    },
+    {
+     "id": "d02-p11",
+     "type": "python",
+     "title": "The filter that lets some through",
+     "topic": "changing a list while looping over it",
+     "brief": "Fix a function that misses every second bad row.",
+     "minutes": 5,
+     "level": 2,
+     "ticket": "`drop_negative` should return the amounts without negative numbers. In the test with one bad value it works. With two bad values in a row, one of them survives:\n\n```\ndrop_negative([5, -1, -2, 7])  ->  should be [5, 7], returns [5, -2, 7]\n```\n\nFix it. The list that is passed in must **not** change.",
+     "starter": "def drop_negative(amounts):\n    for amount in amounts:\n        if amount < 0:\n            amounts.remove(amount)\n    return amounts",
+     "hints": [
+      "Go through the example by hand: which position does the loop look at after the first removal?",
+      "Create a new list with the good values."
+     ],
+     "tests": [
+      {
+       "name": "two bad values in a row",
+       "code": "expect(drop_negative([5, -1, -2, 7]), [5, 7], 'drop_negative([5, -1, -2, 7])')"
+      },
+      {
+       "name": "all bad",
+       "code": "expect(drop_negative([-1, -1, -1]), [], 'drop_negative([-1, -1, -1])')"
+      },
+      {
+       "name": "nothing to drop",
+       "code": "expect(drop_negative([1, 0]), [1, 0], 'drop_negative([1, 0])')"
+      },
+      {
+       "name": "the input stays",
+       "code": "data = [1, -1]\ndrop_negative(data)\nexpect(data, [1, -1], 'the list you passed in')"
+      }
+     ],
+     "solution": "def drop_negative(amounts):\n    return [amount for amount in amounts if amount >= 0]",
+     "explain": "The loop counts positions. When an item is removed, all later items move one place to the left, and the loop jumps over the next one. Build a new list instead of changing the one you are looping over. The comprehension says exactly what you want: keep what is not negative.",
+     "kind": "fix"
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d02-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between WHERE and HAVING?",
+       "a": "`WHERE` filters rows before grouping, `HAVING` filters groups after it. A condition on an aggregate such as `COUNT(*) > 5` can only stand in HAVING.\n\nConditions on ordinary columns belong in WHERE: the server then groups fewer rows and can use an index.",
+       "topic": "group by"
+      },
+      {
+       "q": "What is the difference between COUNT(*), COUNT(column) and COUNT(DISTINCT column)?",
+       "a": "`COUNT(*)` counts all rows. `COUNT(column)` counts rows where the column is not NULL. `COUNT(DISTINCT column)` counts the different non-NULL values.\n\nPractical use: `COUNT(*) - COUNT(email)` is the number of customers without an e-mail address.",
+       "topic": "group by"
+      },
+      {
+       "q": "When do you use a list, a tuple, a set or a dict in Python?",
+       "a": "A **list** for ordered data that changes. A **tuple** for a fixed record, for example `(id, name)`; it can be a dict key. A **set** for unique values and fast \"is it in there?\" checks. A **dict** to find a value by a key.\n\nThe choice matters for speed: a search in a list goes through all items, a search in a set or dict jumps directly to the place.",
+       "topic": "python"
+      }
+     ]
     }
    ]
   },

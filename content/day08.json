@@ -1,0 +1,714 @@
+{
+ "id": "d08",
+ "title": "Changing data and algorithm patterns",
+ "intro": "Until now you only read data. Today you change it, on temp copies where nothing can break. In Python you train the handful of patterns behind most live-coding questions.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: insert, update, delete, merge",
+   "cheat": "```\nCREATE TABLE #t (id INT NOT NULL PRIMARY KEY, name NVARCHAR(50) NOT NULL);     -- temp table: only your session sees it\nSELECT a, b INTO #copy FROM market.orders WHERE ...;                            -- create and fill in one step\n\nINSERT INTO #t (id, name) SELECT ... FROM ...;\nINSERT INTO #t (id, name) VALUES (1, N'a'), (2, N'b');\n\nUPDATE t SET t.price = n.price                                                  -- update from another table\nFROM #products AS t\nJOIN #new AS n ON n.product_id = t.product_id;\n\nDELETE t FROM #t AS t JOIN #bad AS b ON b.id = t.id;\n\nDELETE FROM #orders OUTPUT deleted.* INTO #archive WHERE ...;                   -- move rows in one statement\n\nMERGE #target AS t\nUSING #source AS s ON s.id = t.id\nWHEN MATCHED AND t.price <> s.price THEN UPDATE SET t.price = s.price\nWHEN NOT MATCHED BY TARGET THEN INSERT (id, price) VALUES (s.id, s.price);      -- the semicolon is required\n```\n\n- **Before every UPDATE or DELETE**, run the same FROM and WHERE as a SELECT and look at the rows.\n- `UPDATE ... FROM` with several matching source rows picks one of them without telling you. Aggregate the source first.\n- `OUTPUT inserted.col, deleted.col` returns the new and the old values of the changed rows. `@@ROWCOUNT` holds the number of rows of the last statement.\n- `DELETE` removes chosen rows, `TRUNCATE TABLE` empties the table quickly and resets the identity, `DROP TABLE` removes the table itself.\n- In these tasks you work on temp copies, so you cannot damage the practice database.",
+   "tasks": [
+    {
+     "id": "d08-s01",
+     "type": "sql",
+     "title": "Fill the VIP list",
+     "topic": "INSERT ... SELECT",
+     "brief": "Insert the result of a query into a table.",
+     "minutes": 7,
+     "level": 1,
+     "ticket": "An empty table is ready for you:\n\n```\n#vip (customer_id INT, full_name NVARCHAR(101), orders INT, source VARCHAR(20) DEFAULT 'rule')\n```\n\nInsert all customers with **40 or more orders** (any status). `full_name` is first and last name with a space between. Do not mention the column `source`, so that its default is used.\n\nThe check looks at the content of `#vip` after your script.",
+     "starter": "-- fill #vip",
+     "hints": [
+      "First write the SELECT and check its rows.",
+      "Put `INSERT INTO #vip (customer_id, full_name, orders)` in front of it."
+     ],
+     "solution": "INSERT INTO #vip (customer_id, full_name, orders)\nSELECT c.customer_id,\n       CONCAT(c.first_name, ' ', c.last_name),\n       COUNT(*)\nFROM core.customers AS c\nJOIN market.orders AS o ON o.customer_id = c.customer_id\nGROUP BY c.customer_id, c.first_name, c.last_name\nHAVING COUNT(*) >= 40;",
+     "explain": "Always list the target columns. An INSERT without a column list breaks, or worse, puts values into the wrong columns, as soon as somebody changes the table. Columns you leave out get their default or NULL.",
+     "pg": "Identical; temp tables are created with `CREATE TEMP TABLE vip` and have no `#`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT customer_id, full_name, orders, source FROM #vip ORDER BY customer_id;",
+      "setup": "CREATE TABLE #vip (\n    customer_id INT NOT NULL PRIMARY KEY,\n    full_name NVARCHAR(101) NOT NULL,\n    orders INT NOT NULL,\n    source VARCHAR(20) NOT NULL DEFAULT 'rule'\n);",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-s02",
+     "type": "sql",
+     "title": "A temp table for a heavy step",
+     "topic": "SELECT INTO, temp tables",
+     "brief": "Store an intermediate result once and use it twice.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Write a script with two steps:\n\n1. Store the totals of all orders placed in **June 2026** in a temp table `#june` with the columns `order_id`, `customer_id`, `status` and `total` (sum of `quantity * unit_price * (100 - discount_pct) / 100`). Create it with `SELECT ... INTO`.\n2. From `#june`, return one row per `status`, sorted by `status`:\n   - `status`, `orders`\n   - `avg_total`: the average total of this status, rounded to a whole number\n   - `above_avg`: how many orders of this status have a total above the average of **all** June orders",
+     "starter": "-- Your query",
+     "hints": [
+      "`SELECT ... INTO #june FROM ...` creates the table from the result.",
+      "Separate the two statements with a semicolon.",
+      "The overall average is a scalar subquery: `(SELECT AVG(total) FROM #june)`."
+     ],
+     "solution": "SELECT o.order_id, o.customer_id, o.status,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\nINTO #june\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nWHERE o.order_date >= '20260601'\n  AND o.order_date <  '20260701'\nGROUP BY o.order_id, o.customer_id, o.status;\n\nSELECT status,\n       COUNT(*) AS orders,\n       CAST(ROUND(AVG(total), 0) AS DECIMAL(18,0)) AS avg_total,\n       SUM(CASE WHEN total > (SELECT AVG(total) FROM #june) THEN 1 ELSE 0 END) AS above_avg\nFROM #june\nGROUP BY status\nORDER BY status;",
+     "explain": "The join runs once; the second query reads the small stored result twice. A temp table also has statistics, so the optimizer knows how many rows to expect. That is the difference from a CTE, which is only a name for the query text.",
+     "pg": "`CREATE TEMP TABLE june AS SELECT ...`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d08-s03",
+     "type": "sql",
+     "title": "New price list",
+     "topic": "UPDATE with CASE",
+     "brief": "Change prices by category in one statement.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "`#products` is a copy of the products of the categories 7, 8 and 9 (`product_id`, `product_name`, `category_id`, `price`, `is_active`).\n\nUpdate the prices of **active** products in **one** UPDATE:\n\n- Smartphones (7): 5% higher\n- Laptops (8): 3% lower\n- TVs (9): no change\n\nRound the new prices to whole **thousands** (`ROUND(x, -3)`).",
+     "starter": "-- one UPDATE on #products",
+     "hints": [
+      "`SET price = CASE category_id WHEN 7 THEN ... WHEN 8 THEN ... END`",
+      "What would happen to the TVs without the WHERE?"
+     ],
+     "solution": "UPDATE #products\nSET price = ROUND(CASE category_id\n                      WHEN 7 THEN price * 1.05\n                      WHEN 8 THEN price * 0.97\n                  END, -3)\nWHERE category_id IN (7, 8)\n  AND is_active = 1;",
+     "explain": "The WHERE clause limits the update to rows that really change. If the TVs were included, the CASE would need an `ELSE price`; without it the prices would become NULL. One statement also means one short transaction: nobody sees a half-updated price list.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT product_id, category_id, price FROM #products ORDER BY product_id;",
+      "setup": "SELECT product_id, product_name, category_id, price, is_active\nINTO #products\nFROM market.products\nWHERE category_id IN (7, 8, 9);",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-s04",
+     "type": "sql",
+     "title": "Goods received",
+     "topic": "UPDATE ... FROM with an aggregated source",
+     "brief": "Add deliveries to the stock, including products delivered twice.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "Two tables are ready:\n\n- `#stock (product_id, stock_qty)`: products 1 to 60\n- `#received (delivery_id, product_id, qty)`: today's deliveries. Some products were delivered **more than once**\n\nAdd **all** received quantities to the stock. Products without a delivery stay as they are.",
+     "starter": "-- update #stock from #received",
+     "hints": [
+      "Look for products that appear twice in `#received`.",
+      "Join to a derived table with `SUM(qty)` per product.",
+      "The target is the alias: `UPDATE s SET ... FROM #stock AS s JOIN ...`"
+     ],
+     "solution": "UPDATE s\nSET s.stock_qty = s.stock_qty + r.qty\nFROM #stock AS s\nJOIN (SELECT product_id, SUM(qty) AS qty\n      FROM #received\n      GROUP BY product_id) AS r ON r.product_id = s.product_id;",
+     "explain": "Joining `#received` directly would match some products twice. SQL Server does not add twice in that case: it updates the row once, with one of the matching values, and gives no warning. Bring the source down to one row per key first; that rule applies to every UPDATE from another table.",
+     "pg": "`UPDATE stock s SET stock_qty = s.stock_qty + r.qty FROM (SELECT ...) r WHERE r.product_id = s.product_id;`",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT product_id, stock_qty FROM #stock ORDER BY product_id;",
+      "setup": "SELECT product_id, stock_qty INTO #stock FROM market.products WHERE product_id <= 60;\nCREATE TABLE #received (delivery_id INT NOT NULL PRIMARY KEY, product_id INT NOT NULL, qty INT NOT NULL);\nINSERT INTO #received (delivery_id, product_id, qty)\nVALUES (1, 5, 20), (2, 7, 15), (3, 5, 30), (4, 12, 8), (5, 33, 100), (6, 7, 5), (7, 41, 12), (8, 5, 1), (9, 58, 60);",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-s05",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The update that erased the stock",
+     "topic": "correlated UPDATE without WHERE",
+     "brief": "Fix an update that sets untouched rows to NULL.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "`#prices (product_id, price)` holds products 1 to 40. `#new_prices (product_id, price)` holds new prices for a few of them.\n\nAfter the script in the editor, the listed products are right and **all other prices are NULL**. Fix the script so that only products with a new price change.",
+     "starter": "UPDATE #prices\nSET price = (SELECT n.price\n             FROM #new_prices AS n\n             WHERE n.product_id = #prices.product_id);",
+     "hints": [
+      "How many rows does this UPDATE change?",
+      "Use `UPDATE ... FROM ... JOIN`, or add a `WHERE EXISTS` with the same condition."
+     ],
+     "solution": "UPDATE p\nSET p.price = n.price\nFROM #prices AS p\nJOIN #new_prices AS n ON n.product_id = p.product_id;",
+     "explain": "Without a WHERE, the UPDATE touches every row, and for products without a new price the subquery finds nothing and returns NULL. The join version only touches rows that have a partner. Keeping the subquery and adding `WHERE EXISTS (...)` is the portable alternative.",
+     "pg": "The same trap exists in PostgreSQL, Oracle and every other database.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT product_id, price FROM #prices ORDER BY product_id;",
+      "setup": "SELECT product_id, CAST(price AS DECIMAL(12,2)) AS price INTO #prices FROM market.products WHERE product_id <= 40;\nALTER TABLE #prices ALTER COLUMN price DECIMAL(12,2) NULL;\nCREATE TABLE #new_prices (product_id INT NOT NULL PRIMARY KEY, price DECIMAL(12,2) NOT NULL);\nINSERT INTO #new_prices (product_id, price) VALUES (3, 99000), (14, 1250000), (27, 45000), (39, 310000);",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-s06",
+     "type": "sql",
+     "title": "Remove the duplicates for good",
+     "topic": "DELETE through a CTE",
+     "brief": "Delete all but the newest copy of each record.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#feed` is a copy of `stg.orders_feed` with the columns `feed_id`, `order_id`, `status`, `updated_at`.\n\nDelete duplicates so that each `order_id` remains **once**: keep the row with the latest `updated_at` (ties: the higher `feed_id`). Use a CTE with `ROW_NUMBER` and delete through it.",
+     "starter": "-- delete duplicates from #feed",
+     "hints": [
+      "Write the `ROW_NUMBER` query from day 5.",
+      "Then `DELETE FROM copies WHERE rn > 1`."
+     ],
+     "solution": "WITH copies AS (\n    SELECT feed_id,\n           ROW_NUMBER() OVER (PARTITION BY order_id\n                              ORDER BY updated_at DESC, feed_id DESC) AS rn\n    FROM #feed\n)\nDELETE FROM copies\nWHERE rn > 1;",
+     "explain": "SQL Server lets you delete through a CTE as long as it is based on a single table; the rows vanish from `#feed`. It is the shortest solution of a very common interview question. Run it as a SELECT first: `SELECT * FROM copies WHERE rn > 1`.",
+     "pg": "PostgreSQL cannot delete through a CTE like this. Use `DELETE FROM feed WHERE feed_id IN (SELECT feed_id FROM copies WHERE rn > 1)`.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT feed_id, order_id, status, updated_at FROM #feed ORDER BY order_id, feed_id;",
+      "setup": "SELECT feed_id, order_id, status, updated_at INTO #feed FROM stg.orders_feed;",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-s07",
+     "type": "sql",
+     "title": "Move to the archive",
+     "topic": "DELETE ... OUTPUT INTO",
+     "brief": "Delete rows and store them elsewhere in one statement.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "`#orders (order_id, customer_id, order_date, status)` holds all orders. `#archive` has the same columns plus `archived_reason VARCHAR(20)` and is empty.\n\nMove all **cancelled orders placed before 2025** to the archive with the reason `cancelled-old`. Use a single DELETE with an `OUTPUT` clause, so that no row can be lost or copied twice between two statements.",
+     "starter": "-- one DELETE with OUTPUT",
+     "hints": [
+      "The `OUTPUT ... INTO` part stands between `DELETE FROM #orders` and `WHERE`.",
+      "Refer to the columns as `deleted.order_id` and so on; a constant is allowed too."
+     ],
+     "solution": "DELETE FROM #orders\nOUTPUT deleted.order_id, deleted.customer_id, deleted.order_date, deleted.status, 'cancelled-old'\nINTO #archive (order_id, customer_id, order_date, status, archived_reason)\nWHERE status = 'cancelled'\n  AND order_date < '20250101';",
+     "explain": "`OUTPUT` sees every row that the statement changes: `deleted` holds the old values, `inserted` the new ones. With INSERT followed by DELETE, a row that arrives between the two statements would be deleted without being archived.",
+     "pg": "`WITH moved AS (DELETE FROM orders WHERE ... RETURNING *) INSERT INTO archive SELECT *, 'cancelled-old' FROM moved;`",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT 'left' AS part, COUNT(*) AS n, MIN(order_date) AS first_date, MIN(status) AS any_status, CAST(NULL AS VARCHAR(20)) AS reason FROM #orders WHERE status <> 'cancelled' OR order_date >= '20250101'\nUNION ALL\nSELECT 'should be gone', COUNT(*), NULL, NULL, NULL FROM #orders WHERE status = 'cancelled' AND order_date < '20250101'\nUNION ALL\nSELECT 'archive', COUNT(*), MIN(order_date), MIN(status), MIN(archived_reason) FROM #archive\nORDER BY part;",
+      "setup": "SELECT order_id, customer_id, order_date, status INTO #orders FROM market.orders;\nCREATE TABLE #archive (order_id INT NOT NULL, customer_id INT NOT NULL, order_date DATETIME2(0) NOT NULL, status VARCHAR(20) NOT NULL, archived_reason VARCHAR(20) NOT NULL);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d08-s08",
+     "type": "sql",
+     "title": "Synchronise a price list",
+     "topic": "MERGE",
+     "brief": "Update what changed and insert what is new.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "- `#shop_prices (product_id, price, updated_on)`: the current list, products 1 to 30, all `updated_on` = 2026-01-01\n- `#supplier (product_id, price)`: the new list, products 20 to 40. Some prices are unchanged\n\nSynchronise with one `MERGE`:\n\n- known product and a **different** price: set the new price and `updated_on = '20260701'`\n- known product, same price: change **nothing**\n- unknown product: insert it with `updated_on = '20260701'`\n- products missing from the supplier list stay",
+     "starter": "-- MERGE #shop_prices with #supplier",
+     "hints": [
+      "`WHEN MATCHED AND t.price <> s.price THEN UPDATE SET ...`",
+      "`WHEN NOT MATCHED BY TARGET THEN INSERT (...) VALUES (...)`",
+      "End the statement with a semicolon."
+     ],
+     "solution": "MERGE #shop_prices AS t\nUSING #supplier AS s\n    ON s.product_id = t.product_id\nWHEN MATCHED AND t.price <> s.price THEN\n    UPDATE SET t.price = s.price,\n               t.updated_on = '20260701'\nWHEN NOT MATCHED BY TARGET THEN\n    INSERT (product_id, price, updated_on)\n    VALUES (s.product_id, s.price, '20260701');",
+     "explain": "This is the famous **upsert**. The extra condition `AND t.price <> s.price` keeps unchanged rows untouched, so `updated_on` tells the truth and less is written. `MERGE` has a history of bugs and race conditions in SQL Server; many teams prefer UPDATE plus INSERT in a transaction, or add `WITH (HOLDLOCK)`. Know both ways.",
+     "pg": "`INSERT INTO shop_prices ... ON CONFLICT (product_id) DO UPDATE SET price = EXCLUDED.price ... WHERE shop_prices.price <> EXCLUDED.price`; `MERGE` exists since version 15.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT product_id, price, updated_on FROM #shop_prices ORDER BY product_id;",
+      "setup": "SELECT product_id, price, CAST('20260101' AS DATE) AS updated_on INTO #shop_prices FROM market.products WHERE product_id <= 30;\nSELECT product_id, CAST(CASE WHEN product_id % 3 = 0 THEN price + 1000 ELSE price END AS DECIMAL(12,2)) AS price INTO #supplier FROM market.products WHERE product_id BETWEEN 20 AND 40;",
+      "ordered": false
+     }
+    },
+    {
+     "id": "d08-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "What is left in the table?",
+     "topic": "DELETE, TRUNCATE, identity",
+     "minutes": 4,
+     "ticket": "```\nCREATE TABLE #t (id INT IDENTITY(1,1), name VARCHAR(10));\nINSERT INTO #t (name) VALUES ('a'), ('b'), ('c');\nDELETE FROM #t;\nINSERT INTO #t (name) VALUES ('d');\n```",
+     "questions": [
+      {
+       "prompt": "Which `id` does the row `d` have?",
+       "type": "value",
+       "accept": [
+        "4"
+       ],
+       "explain": "DELETE removes the rows but the identity counter goes on."
+      },
+      {
+       "prompt": "Now `TRUNCATE TABLE #t` instead of `DELETE FROM #t`. Which `id` does `d` have?",
+       "type": "value",
+       "accept": [
+        "1"
+       ],
+       "explain": "TRUNCATE resets the identity to its start value. It also needs more rights and fails when a foreign key points to the table."
+      },
+      {
+       "prompt": "An UPDATE runs without any error, and `@@ROWCOUNT` right after it is 0. What does that mean?",
+       "type": "choice",
+       "options": [
+        "No row matched the WHERE clause",
+        "The update was rolled back",
+        "The table is empty"
+       ],
+       "answer": 0,
+       "explain": "Zero rows is a normal result, not an error. In a load script, zero where you expect thousands is worth an alert."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: algorithm patterns",
+   "cheat": "| pattern | when | idea |\n|---|---|---|\n| hash map | \"have I seen it?\", pairs, counting | dict or set, one pass, O(n) |\n| two pointers | sorted input, merging, pairs | move from both ends or along both lists |\n| sliding window | best part of a sequence | add on the right, remove on the left |\n| stack | nesting, undo | `append` and `pop` |\n| sort first | intervals, closest values | O(n log n), then one pass |\n| binary search | sorted input, find a position | halve the range each step |\n\n- `x in list` checks every item: O(n). `x in set` is O(1) on average. Inside a loop, this difference turns seconds into hours.\n- Say the brute-force solution first, state its cost, then improve it. Interviewers want to hear the path.\n- Test the edges aloud: empty input, one item, duplicates, all equal, nothing found.",
+   "tasks": [
+    {
+     "id": "d08-p01",
+     "type": "python",
+     "title": "Two payments, one invoice",
+     "topic": "hash map (two sum)",
+     "brief": "Find two amounts that add up to a target.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "An invoice was paid with exactly **two** transfers. Write `find_pair(amounts, target)` that returns the positions `(i, j)` with `i < j` and `amounts[i] + amounts[j] == target`, or `None`.\n\nIf several pairs fit, return the one with the smallest `j`. Go through the list **once**: comparing every pair with every other is too slow for real data.",
+     "starter": "def find_pair(amounts, target):\n    pass",
+     "hints": [
+      "For the current amount, which value would complete the pair?",
+      "Keep a dict `{amount: position}` of everything seen so far.",
+      "Look into the dict **before** you add the current amount."
+     ],
+     "tests": [
+      {
+       "name": "simple",
+       "code": "expect(find_pair([200, 700, 1100, 1500], 900), (0, 1), 'find_pair([200, 700, 1100, 1500], 900)')"
+      },
+      {
+       "name": "not next to each other",
+       "code": "expect(find_pair([300, 20, 40, 700], 1000), (0, 3), 'find_pair([300, 20, 40, 700], 1000)')"
+      },
+      {
+       "name": "the same amount twice",
+       "code": "expect(find_pair([50, 50], 100), (0, 1), 'find_pair([50, 50], 100)')"
+      },
+      {
+       "name": "one item must not be used twice",
+       "code": "expect(find_pair([50, 10], 100), None, 'find_pair([50, 10], 100)')"
+      },
+      {
+       "name": "smallest j wins",
+       "code": "expect(find_pair([1, 9, 2, 8], 10), (0, 1), 'find_pair([1, 9, 2, 8], 10)')"
+      },
+      {
+       "name": "a long list, checked for speed",
+       "code": "class N(int):\n    ops = 0\n    def __radd__(self, o): N.ops += 1; return N(int(o) + int(self))\n    def __add__(self, o): N.ops += 1; return N(int(self) + int(o))\n    def __rsub__(self, o): N.ops += 1; return N(int(o) - int(self))\n    def __sub__(self, o): N.ops += 1; return N(int(self) - int(o))\nexpect(find_pair([N(i) for i in range(3000)], N(10**9)), None, 'no pair in 3000 amounts')\nexpect_true(N.ops < 50000, 'too many additions: ' + str(N.ops) + '. Go through the list only once and remember what you have seen')"
+      }
+     ],
+     "solution": "def find_pair(amounts, target):\n    seen = {}\n    for j, amount in enumerate(amounts):\n        if target - amount in seen:\n            return seen[target - amount], j\n        seen.setdefault(amount, j)\n    return None",
+     "explain": "Turn the question around: for every amount, ask whether the **missing rest** has already passed by. A dict answers that in constant time, so the whole search is one pass. This is the most asked warm-up problem in the world; explain first why the double loop is O(n²)."
+    },
+    {
+     "id": "d08-p02",
+     "type": "python",
+     "title": "Balanced brackets",
+     "topic": "stack",
+     "brief": "Check whether the brackets of an expression match.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Generated SQL sometimes has broken brackets. Write `balanced(text)` that returns `True` if all `()`, `[]` and `{}` are closed in the right order. Other characters do not matter, except that everything inside single quotes `'...'` is ignored.\n\n```\nbalanced(\"SELECT [a] FROM t WHERE x IN (1, (2))\")  ->  True\nbalanced(\"(]\")                                       ->  False\nbalanced(\"x = ')'\")                                  ->  True\n```",
+     "starter": "def balanced(text):\n    pass",
+     "hints": [
+      "Push opening brackets on a list, pop when a closing one appears.",
+      "Compare the popped bracket with the expected partner.",
+      "At the end the stack must be empty."
+     ],
+     "tests": [
+      {
+       "name": "SQL text",
+       "code": "expect(balanced('SELECT [a] FROM t WHERE x IN (1, (2))'), True, 'balanced(sql)')"
+      },
+      {
+       "name": "wrong partner",
+       "code": "expect(balanced('(]'), False, \"balanced('(]')\")\nexpect(balanced('([)]'), False, \"balanced('([)]')\")"
+      },
+      {
+       "name": "never closed",
+       "code": "expect(balanced('((1)'), False, \"balanced('((1)')\")"
+      },
+      {
+       "name": "closed before opened",
+       "code": "expect(balanced(')('), False, \"balanced(')(')\")"
+      },
+      {
+       "name": "quoted brackets are ignored",
+       "code": "expect(balanced(\"x = ')'\"), True, 'a bracket inside quotes')\nexpect(balanced(\"f('(', x)\"), True, 'a bracket inside quotes within a call')"
+      },
+      {
+       "name": "empty text",
+       "code": "expect(balanced(''), True, \"balanced('')\")"
+      }
+     ],
+     "solution": "PAIRS = {\")\": \"(\", \"]\": \"[\", \"}\": \"{\"}\n\n\ndef balanced(text):\n    stack, quoted = [], False\n    for ch in text:\n        if ch == \"'\":\n            quoted = not quoted\n        elif quoted:\n            continue\n        elif ch in \"([{\":\n            stack.append(ch)\n        elif ch in PAIRS:\n            if not stack or stack.pop() != PAIRS[ch]:\n                return False\n    return not stack",
+     "explain": "The bracket opened last must be closed first: last in, first out, a stack. Two mistakes are typical: popping from an empty stack, and forgetting to check at the end that nothing is left open."
+    },
+    {
+     "id": "d08-p03",
+     "type": "python",
+     "title": "Best week",
+     "topic": "sliding window with a fixed size",
+     "brief": "Find the window of k days with the highest sum.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `best_window(values, k)` that returns a tuple `(start_index, total)` of the `k` consecutive values with the highest sum. In a tie, the earliest window wins. If there are fewer than `k` values, return `None`.\n\nDo not add up every window from scratch; move the window and correct the sum.",
+     "starter": "def best_window(values, k):\n    pass",
+     "hints": [
+      "Calculate the first window with `sum(values[:k])`.",
+      "Then add the new value and subtract the one that leaves.",
+      "Use `>` and not `>=`, so that the earliest window wins."
+     ],
+     "tests": [
+      {
+       "name": "three days",
+       "code": "expect(best_window([1, 5, 2, 8, 1, 1], 3), (1, 15), 'best_window([1, 5, 2, 8, 1, 1], 3)')"
+      },
+      {
+       "name": "negative values",
+       "code": "expect(best_window([-5, -2, -9], 2), (0, -7), 'best_window([-5, -2, -9], 2)')"
+      },
+      {
+       "name": "tie: the earliest",
+       "code": "expect(best_window([2, 2, 2], 2), (0, 4), 'best_window([2, 2, 2], 2)')"
+      },
+      {
+       "name": "window of the full length",
+       "code": "expect(best_window([3, 4], 2), (0, 7), 'best_window([3, 4], 2)')"
+      },
+      {
+       "name": "too short",
+       "code": "expect(best_window([3], 2), None, 'best_window([3], 2)')"
+      },
+      {
+       "name": "window of one",
+       "code": "expect(best_window([3, 9, 4], 1), (1, 9), 'best_window([3, 9, 4], 1)')"
+      }
+     ],
+     "solution": "def best_window(values, k):\n    if len(values) < k:\n        return None\n    total = sum(values[:k])\n    best = (0, total)\n    for end in range(k, len(values)):\n        total += values[end] - values[end - k]\n        if total > best[1]:\n            best = (end - k + 1, total)\n    return best",
+     "explain": "Neighbouring windows share all but two values: one enters on the right, one leaves on the left. That makes the work per step constant, O(n) in total instead of O(n·k)."
+    },
+    {
+     "id": "d08-p04",
+     "type": "python",
+     "title": "Longest stretch without a repeat",
+     "topic": "sliding window with a variable size",
+     "brief": "The classic longest-substring question.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "A recommender wants the longest run of **different** products a customer viewed in a row. Write `longest_unique(items)` that returns the **length** of the longest consecutive part without a repeated item.\n\n```\nlongest_unique([\"a\", \"b\", \"a\", \"c\", \"d\", \"b\"])  ->  4        # b, a, c, d  (or a, c, d, b)\n```",
+     "starter": "def longest_unique(items):\n    pass",
+     "hints": [
+      "Remember the last position of every item in a dict.",
+      "When the item is already **inside** the window, move the start behind its last position.",
+      "The length is `position - start + 1`."
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "expect(longest_unique(['a', 'b', 'a', 'c', 'd', 'b']), 4, 'longest_unique(items)')"
+      },
+      {
+       "name": "works for text too",
+       "code": "expect(longest_unique('abcabcbb'), 3, \"longest_unique('abcabcbb')\")"
+      },
+      {
+       "name": "all the same",
+       "code": "expect(longest_unique('bbbb'), 1, \"longest_unique('bbbb')\")"
+      },
+      {
+       "name": "the window must never move backwards",
+       "code": "expect(longest_unique('abba'), 2, \"longest_unique('abba')\")"
+      },
+      {
+       "name": "empty",
+       "code": "expect(longest_unique([]), 0, 'longest_unique([])')"
+      },
+      {
+       "name": "all different",
+       "code": "expect(longest_unique(range(500)), 500, 'longest_unique(range(500))')"
+      }
+     ],
+     "solution": "def longest_unique(items):\n    last_seen = {}\n    start = best = 0\n    for position, item in enumerate(items):\n        if item in last_seen and last_seen[item] >= start:\n            start = last_seen[item] + 1\n        last_seen[item] = position\n        best = max(best, position - start + 1)\n    return best",
+     "explain": "The window always contains only different items. When a repeat arrives, its start jumps behind the earlier copy. The test `>= start` is the subtle part: an old copy that already lies outside the window must not pull the start back (`abba`)."
+    },
+    {
+     "id": "d08-p05",
+     "type": "python",
+     "title": "Merge maintenance windows",
+     "topic": "sort first, then one pass",
+     "brief": "Combine overlapping time intervals.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Several teams booked maintenance windows as `(start, end)` in minutes since midnight. Write `merge_intervals(intervals)` that returns the merged list, sorted by start. Intervals that overlap **or touch** (`(60, 90)` and `(90, 120)`) become one.\n\nDo not change the input list.",
+     "starter": "def merge_intervals(intervals):\n    pass",
+     "hints": [
+      "Sort by start.",
+      "Compare each interval with the last one in the result only.",
+      "The new end is the **maximum** of both ends."
+     ],
+     "tests": [
+      {
+       "name": "overlap",
+       "code": "expect(merge_intervals([(60, 120), (100, 150), (200, 210)]), [(60, 150), (200, 210)], 'merge_intervals(...)')"
+      },
+      {
+       "name": "touching",
+       "code": "expect(merge_intervals([(60, 90), (90, 120)]), [(60, 120)], 'merge_intervals(...)')"
+      },
+      {
+       "name": "unsorted, one inside another",
+       "code": "expect(merge_intervals([(300, 310), (10, 100), (20, 30)]), [(10, 100), (300, 310)], 'merge_intervals(...)')"
+      },
+      {
+       "name": "nothing to merge",
+       "code": "expect(merge_intervals([(5, 6), (1, 2)]), [(1, 2), (5, 6)], 'merge_intervals(...)')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(merge_intervals([]), [], 'merge_intervals([])')"
+      },
+      {
+       "name": "the input stays",
+       "code": "data = [(3, 4), (1, 2)]\nmerge_intervals(data)\nexpect(data, [(3, 4), (1, 2)], 'the input list')"
+      }
+     ],
+     "solution": "def merge_intervals(intervals):\n    merged = []\n    for start, end in sorted(intervals):\n        if merged and start <= merged[-1][1]:\n            merged[-1] = (merged[-1][0], max(merged[-1][1], end))\n        else:\n            merged.append((start, end))\n    return merged",
+     "explain": "After sorting by start, an interval can only overlap with the last merged one. `max` is needed because a short interval may lie completely inside a longer one. The same problem in SQL is a favourite for senior interviews."
+    },
+    {
+     "id": "d08-p06",
+     "type": "python",
+     "title": "First version at or after a date",
+     "topic": "binary search",
+     "brief": "Find a position in a sorted list by halving.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "A price history is a sorted list. Write `first_at_least(values, target)` that returns the index of the **first** value `>= target`, or `len(values)` if there is none. Write the binary search yourself, without the module `bisect`.",
+     "starter": "def first_at_least(values, target):\n    pass",
+     "hints": [
+      "Search in the half-open range `[low, high)` with `high = len(values)`.",
+      "If the middle value is too small, continue right of it; otherwise keep the middle in the range.",
+      "Loop while `low < high`."
+     ],
+     "tests": [
+      {
+       "name": "between two values",
+       "code": "expect(first_at_least([10, 20, 30, 40], 25), 2, 'first_at_least([10, 20, 30, 40], 25)')"
+      },
+      {
+       "name": "exact hit",
+       "code": "expect(first_at_least([10, 20, 30], 20), 1, 'first_at_least([10, 20, 30], 20)')"
+      },
+      {
+       "name": "duplicates: the first one",
+       "code": "expect(first_at_least([1, 2, 2, 2, 3], 2), 1, 'first_at_least([1, 2, 2, 2, 3], 2)')"
+      },
+      {
+       "name": "before the start and after the end",
+       "code": "expect((first_at_least([5, 6], 1), first_at_least([5, 6], 9)), (0, 2), '(target 1, target 9)')"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(first_at_least([], 3), 0, 'first_at_least([], 3)')"
+      },
+      {
+       "name": "really halves the range",
+       "code": "class L(list):\n    reads = 0\n    def __getitem__(self, i): L.reads += 1; return list.__getitem__(self, i)\n    def __iter__(self): raise AssertionError('do not loop over the whole list')\nexpect(first_at_least(L(range(100000)), 77777), 77777, 'position in 100000 values')\nexpect_true(L.reads < 60, 'too many reads: ' + str(L.reads))"
+      }
+     ],
+     "solution": "def first_at_least(values, target):\n    low, high = 0, len(values)\n    while low < high:\n        middle = (low + high) // 2\n        if values[middle] < target:\n            low = middle + 1\n        else:\n            high = middle\n    return low",
+     "explain": "Keep one promise during the whole loop: everything left of `low` is too small, everything from `high` on is large enough. When both meet, that is the answer. A hundred thousand values need 17 steps. A database index seek works on the same principle."
+    },
+    {
+     "id": "d08-p07",
+     "type": "python",
+     "kind": "fix",
+     "title": "The import that takes all night",
+     "topic": "list versus set lookups",
+     "brief": "Fix a correct but hopelessly slow function.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "`new_ids` returns the incoming ids that are not yet known, without duplicates, in their original order. The results are right, but with 200,000 known ids the job takes hours.\n\nMake it fast. The result must stay exactly the same.",
+     "starter": "def new_ids(incoming, known):\n    result = []\n    for id_ in incoming:\n        if id_ not in known and id_ not in result:\n            result.append(id_)\n    return result",
+     "hints": [
+      "Which operation is repeated inside the loop, and what does it cost?",
+      "Build a `set` once, before the loop.",
+      "Add every accepted id to the same set."
+     ],
+     "tests": [
+      {
+       "name": "result",
+       "code": "expect(new_ids([5, 3, 5, 9, 1], [1, 2, 3]), [5, 9], 'new_ids([5, 3, 5, 9, 1], [1, 2, 3])')"
+      },
+      {
+       "name": "nothing new",
+       "code": "expect(new_ids([1, 2], [1, 2]), [], 'new_ids([1, 2], [1, 2])')"
+      },
+      {
+       "name": "order is kept",
+       "code": "expect(new_ids(['c', 'a', 'b', 'a'], []), ['c', 'a', 'b'], \"new_ids(['c', 'a', 'b', 'a'], [])\")"
+      },
+      {
+       "name": "number of comparisons",
+       "code": "class Id(int):\n    calls = 0\n    def __eq__(self, other): Id.calls += 1; return int(self) == int(other)\n    __hash__ = int.__hash__\nr = new_ids([Id(i) for i in range(1000, 3000)], [Id(i) for i in range(1500)])\nexpect(len(r), 1500, 'number of new ids')\nexpect_true(Id.calls < 40000, 'still too many comparisons: ' + str(Id.calls) + '. A list is searched from the start every time')"
+      }
+     ],
+     "solution": "def new_ids(incoming, known):\n    seen = set(known)\n    result = []\n    for id_ in incoming:\n        if id_ not in seen:\n            seen.add(id_)\n            result.append(id_)\n    return result",
+     "explain": "`in` on a list compares item by item; with 200,000 known ids and as many incoming ones that is 40 billion comparisons. A set jumps to the right place by hash. One set can serve both questions: already known, and already seen in this run."
+    },
+    {
+     "id": "d08-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "How does it grow?",
+     "topic": "Big O",
+     "minutes": 4,
+     "ticket": "`n` is the number of rows. Choose the growth of the work.\n\n```python\ndef f(rows):                      # rows: a list of n numbers\n    rows = sorted(rows)\n    seen = set()\n    for row in rows:\n        if row in seen:\n            return True\n        seen.add(row)\n    return False\n```",
+     "questions": [
+      {
+       "prompt": "What is the time complexity of `f`?",
+       "type": "choice",
+       "options": [
+        "O(n log n)",
+        "O(n)",
+        "O(n²)"
+       ],
+       "answer": 0,
+       "explain": "Sorting costs O(n log n), the loop with a set only O(n). The larger part decides. Here the sort is not needed at all, and without it the function would be O(n)."
+      },
+      {
+       "prompt": "Joining a list of 1,000,000 orders to 1,500 customers: which plan is best?",
+       "type": "choice",
+       "options": [
+        "Build a dict of customers, then one pass over the orders",
+        "For each order, loop over all customers",
+        "Sort the orders by date first"
+       ],
+       "answer": 0,
+       "explain": "That is a hash join: build on the small side, probe with the large side, O(n + m). The nested loop would need 1.5 billion comparisons."
+      },
+      {
+       "prompt": "A binary search over 1,000,000 sorted values needs at most how many steps?",
+       "type": "value",
+       "accept": [
+        "20",
+        "21"
+       ],
+       "explain": "Each step halves the range: 2 to the power of 20 is a little over a million."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d08-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between DELETE, TRUNCATE and DROP?",
+       "a": "`DELETE` removes the rows chosen by a WHERE clause, logs every row, fires triggers and leaves the identity counter alone. `TRUNCATE` empties the whole table by releasing its pages, is much faster, resets the identity and does not work when a foreign key references the table. `DROP` removes the table itself.\n\nIn SQL Server all three can be rolled back inside a transaction, which surprises many people.",
+       "topic": "dml"
+      },
+      {
+       "q": "What is an upsert, and how do you write one in SQL Server?",
+       "a": "Update the row if the key exists, insert it otherwise. One way is `MERGE` with `WHEN MATCHED` and `WHEN NOT MATCHED`. The other is an UPDATE with a join followed by an INSERT with `NOT EXISTS`, both in one transaction.\n\nThe source must have one row per key, so I deduplicate it first. Because `MERGE` is not safe against concurrent inserts by default, I add `WITH (HOLDLOCK)` or choose the two-statement version.",
+       "topic": "dml"
+      },
+      {
+       "q": "When would you use a set or a dict instead of a list in Python?",
+       "a": "When I need to look things up. `x in list` scans the whole list, O(n); a set or dict finds the item by its hash in constant time on average. In a loop over n items, that is the difference between O(n²) and O(n).\n\nThe price: the items must be hashable, a set has no order, and it needs more memory. A list is right when order and duplicates matter or when I only loop.",
+       "topic": "algorithms"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d08-b01",
+     "type": "sql",
+     "title": "Apply a batch of changes",
+     "topic": "deduplicate, MERGE, OUTPUT, summary",
+     "brief": "Load one feed batch into a table and report what happened.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "A small but complete load. Two tables are ready:\n\n- `#orders (order_id, customer_id, order_date, status)`: all current orders (primary key `order_id`)\n- `#batch`: batch **1** of `stg.orders_feed` with `feed_id`, `order_id`, `customer_id`, `order_date`, `status`, `updated_at`. It contains duplicates\n\nWrite a script that\n\n1. takes only the **latest** version of each order in the batch (`updated_at`, then `feed_id`)\n2. updates the status of known orders **if it is different**\n3. inserts unknown orders\n4. finally returns a summary: `action` (`INSERT` or `UPDATE`) and `n`, sorted by `action`\n\n`MERGE ... OUTPUT $action INTO` a table variable or temp table gives you the actions. Tip: the summary query must be the last statement.",
+     "starter": "-- your load script",
+     "hints": [
+      "Deduplicate with `ROW_NUMBER` in a CTE placed before `MERGE`.",
+      "`OUTPUT $action INTO @log (action)` goes at the end of the MERGE, before the semicolon.",
+      "Declare the table variable first: `DECLARE @log TABLE (action VARCHAR(10));`"
+     ],
+     "solution": "DECLARE @log TABLE (action VARCHAR(10) NOT NULL);\n\nWITH latest AS (\n    SELECT order_id, customer_id, order_date, status,\n           ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC, feed_id DESC) AS rn\n    FROM #batch\n)\nMERGE #orders AS t\nUSING (SELECT order_id, customer_id, order_date, status FROM latest WHERE rn = 1) AS s\n    ON s.order_id = t.order_id\nWHEN MATCHED AND t.status <> s.status THEN\n    UPDATE SET t.status = s.status\nWHEN NOT MATCHED BY TARGET THEN\n    INSERT (order_id, customer_id, order_date, status)\n    VALUES (s.order_id, s.customer_id, s.order_date, s.status)\nOUTPUT $action INTO @log (action);\n\nSELECT action, COUNT(*) AS n\nFROM @log\nGROUP BY action\nORDER BY action;",
+     "explain": "Every incremental load has these four parts: deduplicate, update, insert, report. Without the first step, `MERGE` would fail as soon as two versions of one order match the same target row. The counts are not decoration: comparing them with yesterday is the cheapest monitoring there is.",
+     "pg": "`INSERT ... SELECT DISTINCT ON (order_id) ... ON CONFLICT (order_id) DO UPDATE ...`; count the actions with `RETURNING (xmax = 0) AS inserted`.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #orders (order_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, order_date DATETIME2(0) NOT NULL, status VARCHAR(20) NOT NULL);\nINSERT INTO #orders (order_id, customer_id, order_date, status) SELECT order_id, customer_id, order_date, status FROM market.orders;\nSELECT feed_id, order_id, customer_id, order_date, status, updated_at INTO #batch FROM stg.orders_feed WHERE batch_id = 1;"
+     }
+    },
+    {
+     "id": "d08-b02",
+     "type": "python",
+     "title": "A cache with a limit",
+     "topic": "dict order, class design (LRU cache)",
+     "brief": "Keep the most recently used items only.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Looking up exchange rates or customer details again and again is slow, so we cache them. The cache must not grow forever: when it is full, the **least recently used** entry goes.\n\nWrite a class `LRUCache(capacity)`:\n\n- `get(key, default=None)`: returns the value and marks the key as just used\n- `put(key, value)`: stores or replaces a value and marks it as just used; if the cache is over its capacity, the least recently used key is removed\n- `len(cache)` and `key in cache` (the `in` test does **not** count as use)\n- `stats()`: a dict `{\"hits\": .., \"misses\": .., \"evicted\": ..}`; only `get` counts hits and misses\n- a capacity below 1 raises `ValueError`\n\n`get` and `put` must not loop over all entries.\n\nThen write `cached(func, cache)` that returns a function of one argument: it answers from the cache if possible, otherwise calls `func`, stores and returns the result. A result of `None` must be cached too.",
+     "starter": "class LRUCache:\n    def __init__(self, capacity):\n        pass\n\n\ndef cached(func, cache):\n    pass",
+     "hints": [
+      "A dict keeps insertion order. How can you move a key to the end?",
+      "The oldest key is `next(iter(self._data))`.",
+      "In `cached`, use a special default object to notice a miss, because `None` may be a real result."
+     ],
+     "tests": [
+      {
+       "name": "least recently used goes first",
+       "code": "c = LRUCache(2)\nc.put('a', 1); c.put('b', 2); c.put('c', 3)\nexpect(('a' in c, 'b' in c, 'c' in c, len(c)), (False, True, True, 2), \"('a' in c, 'b' in c, 'c' in c, len)\")"
+      },
+      {
+       "name": "get refreshes a key",
+       "code": "c = LRUCache(2)\nc.put('a', 1); c.put('b', 2); c.get('a'); c.put('c', 3)\nexpect(('a' in c, 'b' in c), (True, False), \"('a' in c, 'b' in c)\")"
+      },
+      {
+       "name": "put on an existing key replaces and refreshes",
+       "code": "c = LRUCache(2)\nc.put('a', 1); c.put('b', 2); c.put('a', 10); c.put('c', 3)\nexpect((c.get('a'), 'b' in c, len(c)), (10, False, 2), \"(c.get('a'), 'b' in c, len)\")"
+      },
+      {
+       "name": "in does not refresh",
+       "code": "c = LRUCache(2)\nc.put('a', 1); c.put('b', 2); 'a' in c; c.put('c', 3)\nexpect('a' in c, False, \"'a' in c\")"
+      },
+      {
+       "name": "stats and default",
+       "code": "c = LRUCache(1)\nc.put('a', 1); c.get('a'); c.get('x'); c.put('b', 2)\nexpect((c.get('a', 'none'), c.stats()), ('none', {'hits': 1, 'misses': 2, 'evicted': 1}), '(default value, stats)')"
+      },
+      {
+       "name": "capacity must be positive",
+       "code": "expect_raises(ValueError, lambda: LRUCache(0))"
+      },
+      {
+       "name": "cached calls the function once per key",
+       "code": "calls = []\ndef slow(x):\n    calls.append(x)\n    return None if x == 0 else x * 2\nf = cached(slow, LRUCache(10))\nexpect([f(3), f(3), f(0), f(0)], [6, 6, None, None], 'results')\nexpect(calls, [3, 0], 'real calls of the function')"
+      }
+     ],
+     "solution": "_MISSING = object()\n\n\nclass LRUCache:\n    def __init__(self, capacity):\n        if capacity < 1:\n            raise ValueError(\"capacity must be at least 1\")\n        self.capacity = capacity\n        self._data = {}\n        self._hits = self._misses = self._evicted = 0\n\n    def get(self, key, default=None):\n        if key not in self._data:\n            self._misses += 1\n            return default\n        self._hits += 1\n        self._data[key] = self._data.pop(key)\n        return self._data[key]\n\n    def put(self, key, value):\n        self._data.pop(key, None)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            oldest = next(iter(self._data))\n            del self._data[oldest]\n            self._evicted += 1\n\n    def stats(self):\n        return {\"hits\": self._hits, \"misses\": self._misses, \"evicted\": self._evicted}\n\n    def __len__(self):\n        return len(self._data)\n\n    def __contains__(self, key):\n        return key in self._data\n\n\ndef cached(func, cache):\n    def wrapper(key):\n        value = cache.get(key, _MISSING)\n        if value is _MISSING:\n            value = func(key)\n            cache.put(key, value)\n        return value\n    return wrapper",
+     "explain": "A Python dict remembers insertion order. Removing and re-inserting a key moves it to the end, so the first key is always the least recently used, and `next(iter(d))` finds it without a loop. The private object `_MISSING` tells \"not in the cache\" apart from \"the cached value is None\". The standard library offers all of this as `functools.lru_cache`."
+    }
+   ]
+  }
+ ]
+}

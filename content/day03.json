@@ -1,0 +1,691 @@
+{
+ "id": "d03",
+ "title": "Joins in depth and text parsing",
+ "intro": "Real questions live in more than one table. Today you learn to combine tables without losing rows or inventing them, and to pull clean values out of messy text.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: joins without surprises",
+   "cheat": "```\nSELECT ...\nFROM   a\nJOIN        b ON b.a_id = a.id      -- only rows with a match on both sides\nLEFT JOIN   b ON b.a_id = a.id      -- every row of a; b columns are NULL when nothing matches\nFULL JOIN   b ON b.a_id = a.id      -- every row of both; NULLs on whichever side is missing\nCROSS JOIN  b                       -- every combination, no ON\n```\n\n- **Anti join** (rows of a without a partner in b): `LEFT JOIN b ... WHERE b.id IS NULL`, or `WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)`.\n- **ON versus WHERE in a LEFT JOIN:** a condition on the right table inside `ON` only limits which rows may match. The same condition in `WHERE` throws away the NULL rows and silently turns the LEFT JOIN into an inner join.\n- **Self join:** join a table to itself with two aliases, e.g. employee `e` and manager `m`.\n- **Fan-out:** joining a parent to two different child tables multiplies rows (3 items x 2 payments = 6 rows). Aggregate each child in its own derived table first, then join the totals.\n- `COUNT(b.id)` counts matches (0 when there are none). `COUNT(*)` counts rows, so it says 1 for a parent with no children.\n- Derived table: `JOIN (SELECT order_id, COUNT(*) AS items FROM market.order_items GROUP BY order_id) AS i ON i.order_id = o.order_id`",
+   "tasks": [
+    {
+     "id": "d03-s01",
+     "type": "sql",
+     "title": "Wallet tiers in Jizzakh",
+     "topic": "LEFT JOIN",
+     "brief": "Customers of one region with their wallet tier, including those without a wallet.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "The Jizzakh office (`region_id = 9`) wants to know which of its customers use Lochin Pay.\n\nReturn **every** customer of the region:\n\n- `customer_id`, `last_name`\n- `tier_label`: the wallet tier, or `no wallet` for customers who have none\n\nSorted by `customer_id`. The region has 43 customers, so the result has 43 rows.",
+     "starter": "-- Your query",
+     "hints": [
+      "Start from `core.customers` and `LEFT JOIN pay.wallets`.",
+      "The tier is NULL for customers without a wallet. Replace it with `ISNULL(w.tier, 'no wallet')`."
+     ],
+     "solution": "SELECT c.customer_id, c.last_name, ISNULL(w.tier, 'no wallet') AS tier_label\nFROM core.customers AS c\nLEFT JOIN pay.wallets AS w ON w.customer_id = c.customer_id\nWHERE c.region_id = 9\nORDER BY c.customer_id;",
+     "explain": "An inner join would return only the 30 customers who have a wallet. `LEFT JOIN` keeps all 43 and fills the wallet columns with NULL where nothing matched. One trap to remember: `ISNULL` returns the data type of its first argument, so a replacement text longer than the column gets cut off. `COALESCE` does not have that problem.",
+     "pg": "Same join. Use `COALESCE(w.tier, 'no wallet')`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s02",
+     "type": "sql",
+     "title": "Customers who never ordered",
+     "topic": "anti join",
+     "brief": "Active early sign-ups who have never placed an order.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Marketing plans a \"your first order\" campaign.\n\nReturn **active** customers who signed up **before 2025** and have **never placed an order**:\n\n- `customer_id`, `first_name`, `last_name`, `signup_date`\n- sorted by `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "`LEFT JOIN market.orders` and look for customers where the order side stayed empty.",
+      "`WHERE o.order_id IS NULL` keeps only the customers without any order."
+     ],
+     "solution": "SELECT c.customer_id, c.first_name, c.last_name, c.signup_date\nFROM core.customers AS c\nLEFT JOIN market.orders AS o ON o.customer_id = c.customer_id\nWHERE o.order_id IS NULL\n  AND c.is_active = 1\n  AND c.signup_date < '20250101'\nORDER BY c.customer_id;",
+     "explain": "This is the anti join: keep the left rows for which the join found nothing. After a LEFT JOIN, a NULL in the right table's key column can only mean \"no match\". `WHERE NOT EXISTS (SELECT 1 FROM market.orders AS o WHERE o.customer_id = c.customer_id)` gives the same answer and often the same plan. Avoid `NOT IN (SELECT ...)` for this: one NULL in the subquery makes it return nothing.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s03",
+     "type": "sql",
+     "title": "Products nobody bought",
+     "topic": "NOT EXISTS",
+     "brief": "Active products that never appeared in an order.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "The catalogue team wants to review dead stock.\n\nReturn **active** products that do not appear in **any** order item. Write it with `NOT EXISTS` this time.\n\n- `product_id`, `product_name`, `price`\n- most expensive first, then `product_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "The subquery must refer to the outer row: `WHERE oi.product_id = p.product_id`.",
+      "`WHERE NOT EXISTS (SELECT 1 FROM market.order_items AS oi WHERE ...)`"
+     ],
+     "solution": "SELECT p.product_id, p.product_name, p.price\nFROM market.products AS p\nWHERE p.is_active = 1\n  AND NOT EXISTS (SELECT 1\n                  FROM market.order_items AS oi\n                  WHERE oi.product_id = p.product_id)\nORDER BY p.price DESC, p.product_id;",
+     "explain": "`EXISTS` asks one question per outer row: is there at least one matching row? What the subquery selects does not matter, which is why `SELECT 1` is the convention. Because it stops at the first match, it never multiplies rows the way a join can.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s04",
+     "type": "sql",
+     "title": "Out of stock per seller",
+     "topic": "conditions in ON versus WHERE",
+     "brief": "Number of out-of-stock products for every Samarkand seller, zeros included.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "For **every** seller based in Samarkand (`region_id = 6`), count how many of their products are **out of stock** (`stock_qty = 0`).\n\n- `seller_name`, `out_of_stock`\n- sellers with nothing out of stock must appear with **0**\n- highest count first, then `seller_name`\n\nSamarkand has 10 sellers. If your result has fewer rows, look at where you put the `stock_qty = 0` condition.",
+     "starter": "-- Your query",
+     "hints": [
+      "Sellers are the table you must keep whole, so they go on the left of the LEFT JOIN.",
+      "Move `p.stock_qty = 0` from WHERE into the ON clause.",
+      "Count a column of the products table, not `*`."
+     ],
+     "solution": "SELECT s.seller_name, COUNT(p.product_id) AS out_of_stock\nFROM market.sellers AS s\nLEFT JOIN market.products AS p\n       ON p.seller_id = s.seller_id\n      AND p.stock_qty = 0\nWHERE s.region_id = 6\nGROUP BY s.seller_id, s.seller_name\nORDER BY out_of_stock DESC, s.seller_name;",
+     "explain": "In `ON`, the stock condition only decides which products are allowed to match; a seller with no such product still survives with NULLs. In `WHERE`, the same condition is tested after the join, the NULL rows fail it, and the seller disappears. `COUNT(p.product_id)` counts real matches and gives 0 for the NULL row, where `COUNT(*)` would say 1.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s05",
+     "type": "sql",
+     "title": "Who reports to whom",
+     "topic": "self join",
+     "brief": "Employees of two departments with their manager's name.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "HR needs a reporting list for the Executive Office and the Data Platform department (`department_id` 1 and 2).\n\n- `employee_id`, `full_name`, `job_title`\n- `manager_name`: the full name of the person in `manager_id`, or `none` for someone without a manager\n\nSorted by `employee_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Use `hr.employees` twice with different aliases.",
+      "The join condition links the employee's `manager_id` to the manager's `employee_id`."
+     ],
+     "solution": "SELECT e.employee_id,\n       e.full_name,\n       e.job_title,\n       ISNULL(m.full_name, 'none') AS manager_name\nFROM hr.employees AS e\nLEFT JOIN hr.employees AS m ON m.employee_id = e.manager_id\nWHERE e.department_id IN (1, 2)\nORDER BY e.employee_id;",
+     "explain": "A self join treats one table as two: `e` plays the employee, `m` plays the manager. It has to be a LEFT JOIN, because the CEO has no manager and an inner join would drop that row.",
+     "pg": "Same join, with `COALESCE(m.full_name, 'none')`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s06",
+     "type": "sql",
+     "title": "Paid more than the boss",
+     "topic": "self join with a comparison",
+     "brief": "Current employees who earn more than their direct manager.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "A classic interview question, on real data.\n\nFind **current** employees (no `termination_date`) who earn **more than their direct manager**:\n\n- `employee_id`, `full_name`, `salary`, `manager_name`, `manager_salary`\n- sorted by `employee_id`\n\nIt is rare, so expect a very short result.",
+     "starter": "-- Your query",
+     "hints": [
+      "Self join again: employee `e`, manager `m`.",
+      "Compare `e.salary > m.salary` in WHERE."
+     ],
+     "solution": "SELECT e.employee_id,\n       e.full_name,\n       e.salary,\n       m.full_name AS manager_name,\n       m.salary AS manager_salary\nFROM hr.employees AS e\nJOIN hr.employees AS m ON m.employee_id = e.manager_id\nWHERE e.salary > m.salary\n  AND e.termination_date IS NULL\nORDER BY e.employee_id;",
+     "explain": "Once both roles sit side by side on one row, comparing them is an ordinary WHERE condition. An inner join is right here: someone without a manager cannot earn more than one.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s07",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Paid amounts that are too high",
+     "topic": "join fan-out",
+     "brief": "Fix a query that multiplies payments by the number of order lines.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "A finance analyst wrote the query in the editor for the orders of **29 June 2026** that have a successful payment. It should return, per order:\n\n- `order_id`, `items` (number of order lines), `paid` (total of successful payments)\n- sorted by `order_id`\n\nThe `paid` column is too high for some orders. Find out why and fix the query.",
+     "starter": "SELECT o.order_id,\n       COUNT(oi.order_item_id) AS items,\n       SUM(p.amount) AS paid\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nJOIN pay.payments AS p ON p.order_id = o.order_id AND p.status = 'success'\nWHERE o.order_date >= '20260629'\n  AND o.order_date <  '20260630'\nGROUP BY o.order_id\nORDER BY o.order_id;",
+     "hints": [
+      "Run the query and compare an order that has several lines with one that has a single line.",
+      "Each payment row is repeated once per order line before the SUM.",
+      "Aggregate items per order and payments per order separately, then join the two results to the orders."
+     ],
+     "solution": "SELECT o.order_id, i.items, p.paid\nFROM market.orders AS o\nJOIN (SELECT order_id, COUNT(*) AS items\n      FROM market.order_items\n      GROUP BY order_id) AS i ON i.order_id = o.order_id\nJOIN (SELECT order_id, SUM(amount) AS paid\n      FROM pay.payments\n      WHERE status = 'success'\n      GROUP BY order_id) AS p ON p.order_id = o.order_id\nWHERE o.order_date >= '20260629'\n  AND o.order_date <  '20260630'\nORDER BY o.order_id;",
+     "explain": "An order with 3 lines and 1 payment becomes 3 joined rows, each carrying the full payment, so `SUM(p.amount)` triples it. That is fan-out: two child tables joined to the same parent multiply each other. The cure is to bring each child down to one row per order before joining, here with two derived tables.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s08",
+     "type": "sql",
+     "title": "Wallet or order, but not both",
+     "topic": "FULL JOIN",
+     "brief": "Customers with a wallet but no 2026 order, or a 2026 order but no wallet.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "Product wants to find the gap between wallet users and buyers. Look only at customers with `customer_id` up to 300.\n\nCompare two sets: customers who **have a wallet**, and customers who **placed an order in 2026**. Return the customers who are in **exactly one** of the two sets:\n\n- `customer_id`\n- `has_wallet`: 1 or 0\n- `ordered_2026`: 1 or 0\n\nSorted by `customer_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Build each set as a derived table with one row per customer. The orders side needs `DISTINCT`.",
+      "`FULL JOIN` the two sets on `customer_id`.",
+      "Keep rows where one of the two sides is NULL, and use `COALESCE(w.customer_id, o.customer_id)` for the id."
+     ],
+     "solution": "SELECT COALESCE(w.customer_id, o.customer_id) AS customer_id,\n       CASE WHEN w.customer_id IS NULL THEN 0 ELSE 1 END AS has_wallet,\n       CASE WHEN o.customer_id IS NULL THEN 0 ELSE 1 END AS ordered_2026\nFROM (SELECT customer_id\n      FROM pay.wallets\n      WHERE customer_id <= 300) AS w\nFULL JOIN (SELECT DISTINCT customer_id\n           FROM market.orders\n           WHERE order_date >= '20260101'\n             AND customer_id <= 300) AS o\n       ON o.customer_id = w.customer_id\nWHERE w.customer_id IS NULL\n   OR o.customer_id IS NULL\nORDER BY COALESCE(w.customer_id, o.customer_id);",
+     "explain": "`FULL JOIN` keeps unmatched rows from both sides, which makes it the natural tool for comparing two sets: source against target, yesterday against today. Whichever side is NULL tells you where the row is missing, and `COALESCE` picks the key from the side that has it. Both inputs are reduced to one row per customer first, so nothing fans out.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-s09",
+     "type": "sql",
+     "title": "A grid without holes",
+     "topic": "CROSS JOIN plus LEFT JOIN",
+     "brief": "Order counts for every East region and every status in June 2026, including zeros.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "A dashboard needs a complete grid: every region of the **East** macro zone against every order status, with the number of orders placed in **June 2026**. Combinations without orders must show **0**, otherwise the chart shifts.\n\n- `region_name`, `status`, `orders`\n- sorted by `region_name`, then `status`\n\nThree regions and five statuses: the result has exactly 15 rows.",
+     "starter": "-- Your query",
+     "hints": [
+      "First produce all 15 combinations: regions `CROSS JOIN` the list of distinct statuses.",
+      "Then `LEFT JOIN market.orders` on region, status and the June date range.",
+      "`COUNT(o.order_id)` gives 0 for an empty combination."
+     ],
+     "solution": "SELECT r.region_name, s.status, COUNT(o.order_id) AS orders\nFROM core.regions AS r\nCROSS JOIN (SELECT DISTINCT status FROM market.orders) AS s\nLEFT JOIN market.orders AS o\n       ON o.delivery_region_id = r.region_id\n      AND o.status = s.status\n      AND o.order_date >= '20260601'\n      AND o.order_date <  '20260701'\nWHERE r.macro_zone = 'East'\nGROUP BY r.region_name, s.status\nORDER BY r.region_name, s.status;",
+     "explain": "A GROUP BY can only show combinations that exist in the data. To get the missing ones, first build every combination with `CROSS JOIN` (the grid), then `LEFT JOIN` the facts onto it. All conditions on the orders go into `ON`, for the reason you met in the out-of-stock task.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "How many rows?",
+     "topic": "join row counts",
+     "minutes": 4,
+     "ticket": "Two tiny tables:\n\n```\na.id        b.a_id\n----        ------\n1           2\n2           2\n3           4\n```\n\nWork out the answers in your head before you run anything.",
+     "questions": [
+      {
+       "prompt": "How many rows does `a LEFT JOIN b ON b.a_id = a.id` return?",
+       "type": "value",
+       "accept": [
+        "4"
+       ],
+       "explain": "Id 1 has no match (1 row with NULLs), id 2 matches twice (2 rows), id 3 has no match (1 row). 1 + 2 + 1 = 4."
+      },
+      {
+       "prompt": "How many rows does `a JOIN b ON b.a_id = a.id` return?",
+       "type": "value",
+       "accept": [
+        "2"
+       ],
+       "explain": "Only id 2 has partners, and it has two of them."
+      },
+      {
+       "prompt": "How many rows does `a FULL JOIN b ON b.a_id = a.id` return?",
+       "type": "value",
+       "accept": [
+        "5"
+       ],
+       "explain": "The 4 rows of the LEFT JOIN plus the row from b with `a_id = 4`, which has no partner in a."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: text, patterns and dates",
+   "cheat": "```\nline.split(\" | \", 3)            # at most 3 splits, the rest stays in the last piece\n\" \".join(text.split())          # collapse any run of spaces into one\ntext.partition(\"@\")             # ('before', '@', 'after')\n\nimport re\nre.findall(r\"ORD-(\\d+)\", text)                 # all captured groups, as strings\nre.search(r\"^\\d{4}-\\d{2}$\", text)              # a match object or None\nre.sub(r\"\\s+\", \" \", text)                      # replace by pattern\nre.findall(r\"\\bord-(\\d+)\", text, flags=re.IGNORECASE)\n\nfrom datetime import date, datetime, timedelta\ndatetime.strptime(\"14.03.2026\", \"%d.%m.%Y\").date()     # ValueError if it does not fit\ndate(2026, 3, 14).isoformat()                           # '2026-03-14'\n(date(2026, 3, 14) - date(2026, 3, 1)).days             # 13\ndate.fromisoformat(\"2026-03-14\") + timedelta(days=7)\n```\n\n- `\\d` digit, `\\w` letter/digit/underscore, `\\s` whitespace, `+` one or more, `*` zero or more, `?` optional, `\\b` word boundary, `^` start, `$` end.\n- `strptime` codes: `%Y` 2026, `%m` 03, `%d` 14, `%H:%M:%S` time.\n- ISO dates (`YYYY-MM-DD`) sort correctly as plain strings. Other formats do not.",
+   "tasks": [
+    {
+     "id": "d03-p01",
+     "type": "python",
+     "title": "Parse a log line",
+     "topic": "split with a limit",
+     "brief": "Split a pipe-separated log line into its four fields.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "The loader writes log lines like this:\n\n```\n2026-03-14 10:05:33 | ERROR | loader | Failed to load batch 17 | retry in 5s\n```\n\nWrite `parse_log_line(line)` that returns a dict with the keys `ts`, `level`, `module` and `message`.\n\n- The separator is `\" | \"`.\n- The message is everything after the third separator, and it may contain `\" | \"` itself.\n- `level` is returned in upper case.",
+     "starter": "def parse_log_line(line):\n    pass",
+     "hints": [
+      "`line.split(' | ', 3)` cuts at most three times and returns four pieces.",
+      "Unpack the four pieces into four names."
+     ],
+     "tests": [
+      {
+       "name": "message that contains the separator",
+       "code": "expect(parse_log_line('2026-03-14 10:05:33 | ERROR | loader | Failed to load batch 17 | retry in 5s'), {'ts': '2026-03-14 10:05:33', 'level': 'ERROR', 'module': 'loader', 'message': 'Failed to load batch 17 | retry in 5s'}, 'parse_log_line(line)')"
+      },
+      {
+       "name": "level is upper-cased",
+       "code": "expect(parse_log_line('2026-03-14 10:05:40 | info | api | started')['level'], 'INFO', 'level')"
+      },
+      {
+       "name": "simple line",
+       "code": "expect(parse_log_line('2026-01-01 00:00:00 | WARN | scheduler | slow run'), {'ts': '2026-01-01 00:00:00', 'level': 'WARN', 'module': 'scheduler', 'message': 'slow run'}, 'parse_log_line(line)')"
+      }
+     ],
+     "solution": "def parse_log_line(line):\n    ts, level, module, message = line.split(\" | \", 3)\n    return {\"ts\": ts, \"level\": level.upper(), \"module\": module, \"message\": message}",
+     "explain": "The second argument of `split` caps the number of cuts, so everything after the third separator stays together in the last piece. Without it, a message containing the separator would produce five pieces and the unpacking would fail."
+    },
+    {
+     "id": "d03-p02",
+     "type": "python",
+     "title": "Find order numbers in text",
+     "topic": "re.findall, word boundaries",
+     "brief": "Extract order numbers like ORD-10452 from free text.",
+     "minutes": 6,
+     "level": 2,
+     "drill": true,
+     "ticket": "Support tickets mention orders as `ORD-` followed by digits.\n\nWrite `find_order_ids(text)` that returns the order numbers as a list of `int`:\n\n- upper or lower case (`ORD-7`, `ord-7`)\n- each number once, in the order it first appears\n- `FORD-150` is a truck, not an order: the pattern must start at a word boundary\n\n```\nfind_order_ids(\"Asked about ORD-10452 and ORD-10453; ord-10452 again\")  ->  [10452, 10453]\n```",
+     "starter": "import re\n\n\ndef find_order_ids(text):\n    pass",
+     "hints": [
+      "`re.findall(r'ORD-(\\d+)', text)` returns the digit parts as strings.",
+      "Add `\\b` in front and `flags=re.IGNORECASE`.",
+      "Convert to int and keep only the first occurrence of each."
+     ],
+     "tests": [
+      {
+       "name": "two ids, one repeated",
+       "code": "expect(find_order_ids('Asked about ORD-10452 and ORD-10453; ord-10452 again'), [10452, 10453], 'find_order_ids(text)')"
+      },
+      {
+       "name": "no ids",
+       "code": "expect(find_order_ids('nothing to see here'), [], \"find_order_ids('nothing to see here')\")"
+      },
+      {
+       "name": "FORD-150 is not an order",
+       "code": "expect(find_order_ids('A FORD-150 truck delivered ORD-7'), [7], 'text with FORD-150')"
+      },
+      {
+       "name": "digits stop at the first letter",
+       "code": "expect(find_order_ids('see ord-12a and ORD-9.'), [12, 9], \"find_order_ids('see ord-12a and ORD-9.')\")"
+      },
+      {
+       "name": "order of first appearance",
+       "code": "expect(find_order_ids('ORD-3 ORD-1 ORD-3 ORD-2 ORD-1'), [3, 1, 2], 'repeated ids')"
+      }
+     ],
+     "solution": "import re\n\n\ndef find_order_ids(text):\n    ids = []\n    for number in re.findall(r\"\\bORD-(\\d+)\", text, flags=re.IGNORECASE):\n        value = int(number)\n        if value not in ids:\n            ids.append(value)\n    return ids",
+     "explain": "With one capturing group, `findall` returns just the captured part of every match. `\\b` marks a word boundary, so `ORD` has to start a word. Raw strings (`r\"...\"`) keep the backslashes for the regex engine instead of Python."
+    },
+    {
+     "id": "d03-p03",
+     "type": "python",
+     "title": "Is this an e-mail?",
+     "topic": "validating text step by step",
+     "brief": "Decide whether a string is a plausible e-mail address.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Write `is_valid_email(text)` that returns `True` or `False`.\n\nIgnore spaces around the text. After that, an address is valid when:\n\n- it contains exactly one `@`\n- there is at least one character before the `@`\n- the part after the `@` contains a dot, and does not start or end with a dot\n- it contains no spaces\n\n`None` is not valid.",
+     "starter": "def is_valid_email(text):\n    pass",
+     "hints": [
+      "Return False early for None or empty text, then `strip()`.",
+      "`text.count('@')` tells you how many @ signs there are.",
+      "Split into the two parts and test the domain with `in`, `startswith` and `endswith`."
+     ],
+     "tests": [
+      {
+       "name": "plain address",
+       "code": "expect(is_valid_email('a.b@mail.ru'), True, \"is_valid_email('a.b@mail.ru')\")"
+      },
+      {
+       "name": "spaces around are ignored",
+       "code": "expect(is_valid_email('  Aziz@Gmail.com '), True, \"is_valid_email('  Aziz@Gmail.com ')\")"
+      },
+      {
+       "name": "(at) instead of @",
+       "code": "expect(is_valid_email('a(at)mail.ru'), False, \"is_valid_email('a(at)mail.ru')\")"
+      },
+      {
+       "name": "domain without a dot",
+       "code": "expect(is_valid_email('a@mailru'), False, \"is_valid_email('a@mailru')\")"
+      },
+      {
+       "name": "two @ signs",
+       "code": "expect(is_valid_email('a@@mail.ru'), False, \"is_valid_email('a@@mail.ru')\")"
+      },
+      {
+       "name": "nothing before the @",
+       "code": "expect(is_valid_email('@mail.ru'), False, \"is_valid_email('@mail.ru')\")"
+      },
+      {
+       "name": "space inside",
+       "code": "expect(is_valid_email('a b@mail.ru'), False, \"is_valid_email('a b@mail.ru')\")"
+      },
+      {
+       "name": "domain starts or ends with a dot",
+       "code": "expect(is_valid_email('a@.ru'), False, \"is_valid_email('a@.ru')\")\nexpect(is_valid_email('a@mail.'), False, \"is_valid_email('a@mail.')\")"
+      },
+      {
+       "name": "empty text and None",
+       "code": "expect(is_valid_email(''), False, \"is_valid_email('')\")\nexpect(is_valid_email(None), False, 'is_valid_email(None)')"
+      }
+     ],
+     "solution": "def is_valid_email(text):\n    if not text:\n        return False\n    text = text.strip()\n    if \" \" in text or text.count(\"@\") != 1:\n        return False\n    local, domain = text.split(\"@\")\n    if not local:\n        return False\n    return \".\" in domain and not domain.startswith(\".\") and not domain.endswith(\".\")",
+     "explain": "A chain of early returns reads like the list of rules it implements, and each rule can be tested by itself. A single giant regular expression would also work, but nobody can review it. Checking `not text` first handles both `None` and the empty string."
+    },
+    {
+     "id": "d03-p04",
+     "type": "python",
+     "title": "Dates in three formats",
+     "topic": "datetime.strptime, handling ValueError",
+     "brief": "Parse a date written in one of several formats, or return None.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Source systems send birth dates as text in three formats, plus garbage:\n\n```\n1990-05-17     17.05.1990     1990/05/17     31.02.1990     unknown\n```\n\nWrite `parse_date(text)` that returns a `datetime.date`, or `None` when the text is not a real date in one of the three formats (also for `None` and empty text). Ignore spaces around the text.",
+     "starter": "from datetime import datetime\n\n\ndef parse_date(text):\n    pass",
+     "hints": [
+      "`datetime.strptime(text, '%d.%m.%Y')` parses one format and raises ValueError otherwise.",
+      "Loop over the three formats; return on the first one that works.",
+      "If the loop finishes without returning, return None."
+     ],
+     "tests": [
+      {
+       "name": "ISO format",
+       "code": "from datetime import date\nexpect(parse_date('1990-05-17'), date(1990, 5, 17), \"parse_date('1990-05-17')\")"
+      },
+      {
+       "name": "day.month.year",
+       "code": "from datetime import date\nexpect(parse_date('17.05.1990'), date(1990, 5, 17), \"parse_date('17.05.1990')\")"
+      },
+      {
+       "name": "slashes",
+       "code": "from datetime import date\nexpect(parse_date(' 1990/05/17 '), date(1990, 5, 17), \"parse_date(' 1990/05/17 ')\")"
+      },
+      {
+       "name": "impossible date",
+       "code": "expect(parse_date('31.02.1990'), None, \"parse_date('31.02.1990')\")"
+      },
+      {
+       "name": "garbage, empty and None",
+       "code": "expect(parse_date('unknown'), None, \"parse_date('unknown')\")\nexpect(parse_date(''), None, \"parse_date('')\")\nexpect(parse_date(None), None, 'parse_date(None)')"
+      },
+      {
+       "name": "returns a date, not a datetime",
+       "code": "from datetime import datetime, date\nd = parse_date('2001-01-31')\nexpect_true(type(d) is date, 'expected a datetime.date, got ' + type(d).__name__)"
+      }
+     ],
+     "solution": "from datetime import datetime\n\nFORMATS = (\"%Y-%m-%d\", \"%d.%m.%Y\", \"%Y/%m/%d\")\n\n\ndef parse_date(text):\n    if not text:\n        return None\n    text = text.strip()\n    for fmt in FORMATS:\n        try:\n            return datetime.strptime(text, fmt).date()\n        except ValueError:\n            continue\n    return None",
+     "explain": "`strptime` raises `ValueError` both for the wrong format and for a date that does not exist, so one `try` covers both cases. Trying the formats in a loop keeps the list easy to extend. `.date()` drops the midnight time that `strptime` always adds."
+    },
+    {
+     "id": "d03-p05",
+     "type": "python",
+     "title": "Late days and exact age",
+     "topic": "date arithmetic",
+     "brief": "Compute delivery delay in days and a person's exact age on a given date.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Two small date functions. All arguments are ISO strings (`YYYY-MM-DD`).\n\n- `days_late(due, delivered)`: how many days after `due` the delivery happened. Early or on time is `0`.\n- `age_on(birth, on)`: full years completed on the date `on`. Somebody born on 20 December 2000 is 24 on 10 January 2025.\n\n```\ndays_late(\"2026-03-10\", \"2026-03-14\")  ->  4\nage_on(\"2000-12-20\", \"2025-01-10\")     ->  24\n```",
+     "starter": "from datetime import date\n\n\ndef days_late(due, delivered):\n    pass\n\n\ndef age_on(birth, on):\n    pass",
+     "hints": [
+      "`date.fromisoformat('2026-03-10')` turns the text into a date.",
+      "`(d2 - d1).days` is the difference in days; `max(0, ...)` removes negative values.",
+      "For the age compare `(month, day)` of both dates."
+     ],
+     "tests": [
+      {
+       "name": "four days late",
+       "code": "expect(days_late('2026-03-10', '2026-03-14'), 4, \"days_late('2026-03-10', '2026-03-14')\")"
+      },
+      {
+       "name": "early delivery is zero",
+       "code": "expect(days_late('2026-03-10', '2026-03-08'), 0, \"days_late('2026-03-10', '2026-03-08')\")"
+      },
+      {
+       "name": "across a month end",
+       "code": "expect(days_late('2026-02-27', '2026-03-02'), 3, \"days_late('2026-02-27', '2026-03-02')\")"
+      },
+      {
+       "name": "birthday not reached yet",
+       "code": "expect(age_on('2000-12-20', '2025-01-10'), 24, \"age_on('2000-12-20', '2025-01-10')\")"
+      },
+      {
+       "name": "on the birthday itself",
+       "code": "expect(age_on('2000-12-20', '2025-12-20'), 25, \"age_on('2000-12-20', '2025-12-20')\")"
+      },
+      {
+       "name": "born on 29 February",
+       "code": "expect(age_on('2004-02-29', '2025-02-28'), 20, \"age_on('2004-02-29', '2025-02-28')\")\nexpect(age_on('2004-02-29', '2025-03-01'), 21, \"age_on('2004-02-29', '2025-03-01')\")"
+      }
+     ],
+     "solution": "from datetime import date\n\n\ndef days_late(due, delivered):\n    days = (date.fromisoformat(delivered) - date.fromisoformat(due)).days\n    return max(0, days)\n\n\ndef age_on(birth, on):\n    b, d = date.fromisoformat(birth), date.fromisoformat(on)\n    return d.year - b.year - ((d.month, d.day) < (b.month, b.day))",
+     "explain": "Subtracting two dates gives a `timedelta`, and `.days` is the whole-day difference. For the age, subtract the years and take one off if this year's birthday has not happened yet. Comparing `(month, day)` tuples does that in one expression, and `True` counts as 1 in arithmetic. You solved the same problem in T-SQL on day 1."
+    },
+    {
+     "id": "d03-p06",
+     "type": "python",
+     "title": "Tidy a name",
+     "topic": "split and join",
+     "brief": "Collapse spaces and fix the letter case of a full name.",
+     "minutes": 6,
+     "level": 1,
+     "ticket": "Names arrive as `\"  jasur   KARIMOV \"` or `\" o'tkir  JO'RAYEV\"`.\n\nWrite `clean_name(raw)`:\n\n- remove spaces at both ends and squeeze every run of spaces into one\n- each word: first letter upper case, the rest lower case\n- apostrophes stay as they are (`O'tkir`, not `O'Tkir`)",
+     "starter": "def clean_name(raw):\n    pass",
+     "hints": [
+      "`raw.split()` with no argument handles all the spaces at once.",
+      "Capitalize each word, then `' '.join(...)`."
+     ],
+     "tests": [
+      {
+       "name": "extra spaces and capitals",
+       "code": "expect(clean_name('  jasur   KARIMOV '), 'Jasur Karimov', \"clean_name('  jasur   KARIMOV ')\")"
+      },
+      {
+       "name": "apostrophes",
+       "code": "expect(clean_name(\" o'tkir  JO'RAYEV\"), \"O'tkir Jo'rayev\", 'clean_name(\" o\\'tkir  JO\\'RAYEV\")')"
+      },
+      {
+       "name": "already clean",
+       "code": "expect(clean_name('Madina Yusupova'), 'Madina Yusupova', \"clean_name('Madina Yusupova')\")"
+      },
+      {
+       "name": "three words",
+       "code": "expect(clean_name('ABDULLAYEV   aziz   BEK'), 'Abdullayev Aziz Bek', \"clean_name('ABDULLAYEV   aziz   BEK')\")"
+      },
+      {
+       "name": "only spaces",
+       "code": "expect(clean_name('   '), '', \"clean_name('   ')\")"
+      }
+     ],
+     "solution": "def clean_name(raw):\n    return \" \".join(word.capitalize() for word in raw.split())",
+     "explain": "`split()` without an argument cuts on any run of whitespace and ignores the ends, which removes the need for `strip` and for a regex. `join` then puts the words back with single spaces. `capitalize` only touches the first character, so the apostrophe is safe."
+    },
+    {
+     "id": "d03-p07",
+     "type": "python",
+     "kind": "fix",
+     "title": "The latest export file",
+     "topic": "comparing numbers stored as text",
+     "brief": "Fix a function that picks the wrong export file.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Export files are named `export_1.csv`, `export_2.csv`, and so on. The function in the editor should return the file with the **highest batch number**, or `None` for an empty list.\n\nIt worked for months and broke when batch 10 arrived. Fix it.",
+     "starter": "def latest_export(names):\n    # returns the file with the highest batch number\n    return max(names)",
+     "hints": [
+      "Try `'export_9.csv' > 'export_10.csv'` in the editor and print the result.",
+      "Give `max` a `key` that extracts the number as an int.",
+      "Handle the empty list before calling `max`."
+     ],
+     "tests": [
+      {
+       "name": "batch 10 is newer than batch 9",
+       "code": "expect(latest_export(['export_9.csv', 'export_10.csv']), 'export_10.csv', \"latest_export(['export_9.csv', 'export_10.csv'])\")"
+      },
+      {
+       "name": "three digits",
+       "code": "expect(latest_export(['export_2.csv', 'export_100.csv', 'export_11.csv']), 'export_100.csv', 'latest_export with batch 100')"
+      },
+      {
+       "name": "single file",
+       "code": "expect(latest_export(['export_5.csv']), 'export_5.csv', \"latest_export(['export_5.csv'])\")"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(latest_export([]), None, 'latest_export([])')"
+      }
+     ],
+     "solution": "def latest_export(names):\n    if not names:\n        return None\n    return max(names, key=lambda name: int(name.split(\"_\")[1].split(\".\")[0]))",
+     "explain": "Strings are compared character by character, so `'export_9.csv'` beats `'export_10.csv'` because `'9' > '1'`. The fix is to compare what you mean: the number. `max` accepts the same `key` function as `sorted`. The same bug appears in SQL when numbers are stored in a text column."
+    },
+    {
+     "id": "d03-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "What does it print?",
+     "topic": "string methods and comparisons",
+     "minutes": 3,
+     "ticket": "```python\ns = \"  Data,Engineer ,2026 \"\nparts = [p.strip() for p in s.split(\",\")]\nprint(len(parts), parts[1].upper(), parts[-1][-2:])\n```",
+     "questions": [
+      {
+       "prompt": "Type the exact output.",
+       "type": "value",
+       "accept": [
+        "3 ENGINEER 26"
+       ],
+       "explain": "`split(',')` gives three pieces, each is stripped, so `parts` is `['Data', 'Engineer', '2026']`. `parts[-1][-2:]` takes the last two characters of the last piece."
+      },
+      {
+       "prompt": "And this one: `print(\"2026-03-14\" < \"2026-3-2\")`",
+       "type": "choice",
+       "options": [
+        "True",
+        "False",
+        "It raises TypeError"
+       ],
+       "answer": 0,
+       "explain": "Strings compare character by character. The first difference is at index 5: `'0'` against `'3'`, and `'0'` is smaller. The result is True even though 14 March is after 2 March, which is exactly why dates must be zero-padded (ISO) or parsed before comparing."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d03-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between INNER JOIN, LEFT JOIN and FULL JOIN?",
+       "a": "An **inner join** returns only the pairs of rows that satisfy the join condition. A **left join** returns the same pairs plus every left row that found no partner, with NULLs in the right table's columns. A **full join** does that for both sides.\n\nExample: customers LEFT JOIN orders keeps customers who never ordered; an inner join drops them. Pitfall worth mentioning: a WHERE condition on the right table of a left join removes the NULL rows and turns it back into an inner join.",
+       "topic": "joins"
+      },
+      {
+       "q": "You join orders to order items and to payments, then SUM the payments. The totals are too high. Why, and how do you fix it?",
+       "a": "This is **fan-out**. Items and payments are both children of the order and unrelated to each other, so the join produces every combination: 3 items and 1 payment give 3 rows, each carrying the full payment, and the SUM triples it.\n\nFix: reduce each child to one row per order before joining (a derived table or CTE with GROUP BY for each), then join those totals. `COUNT(DISTINCT ...)` can repair counts but not sums.",
+       "topic": "joins"
+      },
+      {
+       "q": "In a LEFT JOIN, what is the difference between putting a condition in ON and putting it in WHERE?",
+       "a": "A condition in **ON** is part of the matching: it decides which right rows may pair with a left row. Left rows without a qualifying partner are still returned, with NULLs.\n\nA condition in **WHERE** is applied after the join, to the joined rows. If it tests a right-table column, the NULL rows fail it and disappear, so the query behaves like an inner join. Rule of thumb: filters on the preserved (left) table go in WHERE, filters on the optional (right) table go in ON.",
+       "topic": "joins"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d03-b01",
+     "type": "sql",
+     "title": "Seller scorecard",
+     "topic": "pre-aggregation, LEFT JOIN, several measures",
+     "brief": "Catalogue size and delivered sales for sellers who joined in 2025.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "The marketplace team reviews every seller who **joined in 2025**. One row per seller:\n\n- `seller_name`\n- `products`: number of products in their catalogue\n- `products_sold`: how many of those products were sold at least once in a **delivered** order\n- `units_sold`: units sold in delivered orders (0 if none)\n- `revenue`: line totals from delivered orders (0 if none)\n\nHighest revenue first, then `seller_name`.\n\nA seller whose products never sold must still appear. A line total is `quantity * unit_price * (100 - discount_pct) / 100`.",
+     "starter": "-- Your query",
+     "hints": [
+      "First write the inner query alone: units and revenue per `product_id` for delivered orders.",
+      "Join sellers to products, then LEFT JOIN that per-product result.",
+      "`COUNT(*)` counts products; `COUNT(sales.product_id)` counts only products that have sales."
+     ],
+     "solution": "SELECT s.seller_name,\n       COUNT(*) AS products,\n       COUNT(sales.product_id) AS products_sold,\n       ISNULL(SUM(sales.units), 0) AS units_sold,\n       ISNULL(SUM(sales.revenue), 0) AS revenue\nFROM market.sellers AS s\nJOIN market.products AS p ON p.seller_id = s.seller_id\nLEFT JOIN (SELECT oi.product_id,\n                  SUM(oi.quantity) AS units,\n                  SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n           FROM market.order_items AS oi\n           JOIN market.orders AS o ON o.order_id = oi.order_id\n           WHERE o.status = 'delivered'\n           GROUP BY oi.product_id) AS sales ON sales.product_id = p.product_id\nWHERE s.joined_date >= '20250101'\n  AND s.joined_date <  '20260101'\nGROUP BY s.seller_id, s.seller_name\nORDER BY revenue DESC, s.seller_name;",
+     "explain": "The derived table brings sales down to one row per product, so joining it to products cannot multiply anything: after the join there is still exactly one row per product. That makes `COUNT(*)` the catalogue size and `COUNT(sales.product_id)` the number of products that sold. `SUM` over only NULLs is NULL, hence the `ISNULL(..., 0)`.",
+     "pg": "Same structure with `COALESCE` instead of `ISNULL`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d03-b02",
+     "type": "python",
+     "title": "Clean a customer export",
+     "topic": "combining parsing, validation and dates",
+     "brief": "Turn a messy semicolon-separated customer export into clean records and count rejects.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "You get a customer export as one string. The first line is the header:\n\n```\nfull_name;phone;email;birth_date\n  jasur   KARIMOV ;998 90 123 45 67;Jasur.K@Gmail.com ;17.05.1990\nLola Saidova;;lola(at)mail.ru;unknown\n```\n\nWrite `clean_customers(text)` that returns a tuple `(records, rejected)`.\n\nEach record is a dict:\n\n- `name`: spaces squeezed, each word capitalized\n- `phone`: `+998` plus 9 digits, or `None` (rules from day 1: keep digits only; 12 digits starting with 998, or exactly 9 digits)\n- `email`: stripped and lower case if it is valid (rules from the e-mail task), otherwise `None`\n- `birth_date`: ISO text `YYYY-MM-DD` if it is a real date in one of the three known formats, otherwise `None`\n\nA row is **rejected** (counted, not returned) when it does not have exactly 4 fields, when the name is empty, or when it has neither a valid phone nor a valid e-mail. Skip blank lines without counting them.",
+     "starter": "from datetime import datetime\n\n\ndef clean_customers(text):\n    pass",
+     "hints": [
+      "Write one helper per field: phone, e-mail, date. Each returns the clean value or None.",
+      "`text.splitlines()[1:]` skips the header.",
+      "Reject first (field count, empty name, no contact), then build the record."
+     ],
+     "tests": [
+      {
+       "name": "a clean row and a rejected row",
+       "code": "text = 'full_name;phone;email;birth_date\\n  jasur   KARIMOV ;998 90 123 45 67;Jasur.K@Gmail.com ;17.05.1990\\nLola Saidova;;lola(at)mail.ru;unknown\\n'\nexpect(clean_customers(text), ([{'name': 'Jasur Karimov', 'phone': '+998901234567', 'email': 'jasur.k@gmail.com', 'birth_date': '1990-05-17'}], 1), 'clean_customers(text)')"
+      },
+      {
+       "name": "phone only is enough",
+       "code": "text = 'full_name;phone;email;birth_date\\nAziz Aliyev;(93) 111-22-33;;1988/01/02'\nexpect(clean_customers(text), ([{'name': 'Aziz Aliyev', 'phone': '+998931112233', 'email': None, 'birth_date': '1988-01-02'}], 0), 'row with phone only')"
+      },
+      {
+       "name": "e-mail only is enough, bad date becomes None",
+       "code": "text = 'full_name;phone;email;birth_date\\nmadina YUSUPOVA;12345; madina@inbox.uz;31.02.1990'\nexpect(clean_customers(text), ([{'name': 'Madina Yusupova', 'phone': None, 'email': 'madina@inbox.uz', 'birth_date': None}], 0), 'row with e-mail only')"
+      },
+      {
+       "name": "wrong field count and empty name are rejected",
+       "code": "text = 'full_name;phone;email;birth_date\\nonly;three;fields\\n   ;+998901234567;a@b.uz;2000-01-01\\n\\n'\nexpect(clean_customers(text), ([], 2), 'two bad rows and a blank line')"
+      },
+      {
+       "name": "header only",
+       "code": "expect(clean_customers('full_name;phone;email;birth_date'), ([], 0), 'header only')"
+      },
+      {
+       "name": "order of rows is kept",
+       "code": "text = 'full_name;phone;email;birth_date\\nB b;901234567;;\\nA a;911234567;;'\nexpect([r['name'] for r in clean_customers(text)[0]], ['B B', 'A A'], 'names in input order')"
+      }
+     ],
+     "solution": "from datetime import datetime\n\nFORMATS = (\"%Y-%m-%d\", \"%d.%m.%Y\", \"%Y/%m/%d\")\n\n\ndef clean_phone(raw):\n    digits = \"\".join(ch for ch in raw if ch.isdigit())\n    if len(digits) == 12 and digits.startswith(\"998\"):\n        return \"+\" + digits\n    if len(digits) == 9:\n        return \"+998\" + digits\n    return None\n\n\ndef clean_email(raw):\n    text = raw.strip().lower()\n    if not text or \" \" in text or text.count(\"@\") != 1:\n        return None\n    local, domain = text.split(\"@\")\n    if not local or \".\" not in domain or domain.startswith(\".\") or domain.endswith(\".\"):\n        return None\n    return text\n\n\ndef clean_date(raw):\n    for fmt in FORMATS:\n        try:\n            return datetime.strptime(raw.strip(), fmt).date().isoformat()\n        except ValueError:\n            continue\n    return None\n\n\ndef clean_customers(text):\n    records, rejected = [], 0\n    for line in text.splitlines()[1:]:\n        if not line.strip():\n            continue\n        parts = line.split(\";\")\n        if len(parts) != 4:\n            rejected += 1\n            continue\n        name = \" \".join(word.capitalize() for word in parts[0].split())\n        phone, email = clean_phone(parts[1]), clean_email(parts[2])\n        if not name or (phone is None and email is None):\n            rejected += 1\n            continue\n        records.append({\"name\": name, \"phone\": phone, \"email\": email, \"birth_date\": clean_date(parts[3])})\n    return records, rejected",
+     "explain": "Each field gets its own small function that returns a clean value or `None`, and the main loop only decides what to do with the row. That shape makes every rule testable alone and keeps the loop readable. You will meet the same messy data again in SQL (`stg.customers_raw`) on day 11."
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,619 @@
+{
+ "id": "d04",
+ "title": "Subqueries, CTEs and solid functions",
+ "intro": "Today both languages teach the same skill: split a hard problem into small named steps. In SQL those steps are subqueries and CTEs, in Python they are functions.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: queries inside queries",
+   "cheat": "```\nWHERE price > (SELECT AVG(price) FROM market.products)        -- scalar subquery: exactly one value\nWHERE region_id IN (SELECT region_id FROM core.regions ...)   -- a list of values\nWHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)            -- is there at least one match?\n\nWITH delivered AS (                                           -- CTE: a named step\n    SELECT ... FROM market.orders WHERE status = 'delivered'\n), totals AS (                                                -- later steps can use earlier ones\n    SELECT ... FROM delivered GROUP BY ...\n)\nSELECT ... FROM totals;\n```\n\n- **Correlated subquery:** refers to the outer row, so logically it runs once per outer row.\n- **`NOT IN` and NULL:** if the subquery returns a single NULL, `NOT IN` returns no rows at all. Prefer `NOT EXISTS`.\n- A CTE is not stored. It is a readable way to write a subquery, valid for one statement only.\n- Set operators work on whole rows with matching column lists: `UNION` (distinct), `UNION ALL` (keeps duplicates, faster), `INTERSECT` (in both), `EXCEPT` (in the first, not in the second). One `ORDER BY`, at the very end.\n- `ORDER BY` is not allowed inside a CTE or derived table unless you also use `TOP` or `OFFSET`.",
+   "tasks": [
+    {
+     "id": "d04-s01",
+     "type": "sql",
+     "title": "Smartphones above the average",
+     "topic": "scalar subquery",
+     "brief": "Active smartphones priced above the category average.",
+     "minutes": 7,
+     "level": 1,
+     "ticket": "The category manager wants to see the upper half of the smartphone shelf (`category_id = 7`).\n\nReturn **active** smartphones that cost **more than the average price of active smartphones**:\n\n- `product_name`, `price`\n- most expensive first, then `product_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "An aggregate is not allowed directly in WHERE. Compute it in a subquery in parentheses.",
+      "Repeat the category and the active filter inside the subquery."
+     ],
+     "solution": "SELECT product_name, price\nFROM market.products\nWHERE category_id = 7\n  AND is_active = 1\n  AND price > (SELECT AVG(price)\n               FROM market.products\n               WHERE category_id = 7\n                 AND is_active = 1)\nORDER BY price DESC, product_name;",
+     "explain": "You cannot write `WHERE price > AVG(price)`, because WHERE runs before any aggregation. The scalar subquery computes the average separately and hands back one value. The filters must be repeated inside it: the subquery knows nothing about the outer WHERE.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s02",
+     "type": "sql",
+     "title": "Above the average of their own category",
+     "topic": "correlated subquery",
+     "brief": "Compare each product with the average of its own category.",
+     "minutes": 9,
+     "level": 2,
+     "drill": true,
+     "ticket": "Now the same question for two categories at once: Laptops (8) and TVs (9). Each product must be compared with the average of **its own** category.\n\nReturn active products of categories 8 and 9 that cost more than the average active product **in the same category**:\n\n- `category_id`, `product_name`, `price`\n- sorted by `category_id`, then `price` from high to low, then `product_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "The inner query needs its own alias, for example `x`.",
+      "Correlate it: `WHERE x.category_id = p.category_id`."
+     ],
+     "solution": "SELECT p.category_id, p.product_name, p.price\nFROM market.products AS p\nWHERE p.category_id IN (8, 9)\n  AND p.is_active = 1\n  AND p.price > (SELECT AVG(x.price)\n                 FROM market.products AS x\n                 WHERE x.category_id = p.category_id\n                   AND x.is_active = 1)\nORDER BY p.category_id, p.price DESC, p.product_name;",
+     "explain": "`x.category_id = p.category_id` links the subquery to the row being tested, which makes it a correlated subquery. The same answer can be written with a derived table of averages joined on `category_id`, or with a window function (day 5): `AVG(price) OVER (PARTITION BY category_id)`.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s03",
+     "type": "sql",
+     "title": "Unhappy and returned",
+     "topic": "EXISTS twice",
+     "brief": "Customers with a returned order and a one-star review.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Customer care will call people who had a really bad experience.\n\nReturn customers who have **at least one returned order** and wrote **at least one 1-star review**:\n\n- `customer_id`, `first_name`, `phone`\n- one row per customer, sorted by `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Two independent yes/no questions about a customer: two `EXISTS` conditions.",
+      "Each subquery is linked with `customer_id = c.customer_id`."
+     ],
+     "solution": "SELECT c.customer_id, c.first_name, c.phone\nFROM core.customers AS c\nWHERE EXISTS (SELECT 1\n              FROM market.orders AS o\n              WHERE o.customer_id = c.customer_id\n                AND o.status = 'returned')\n  AND EXISTS (SELECT 1\n              FROM market.reviews AS r\n              WHERE r.customer_id = c.customer_id\n                AND r.rating = 1)\nORDER BY c.customer_id;",
+     "explain": "Joining orders and reviews would multiply rows (fan-out again) and force a `DISTINCT` to hide the damage. `EXISTS` only tests for presence, so every customer appears exactly once and SQL Server can stop at the first match.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s04",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The empty report",
+     "topic": "NOT IN and NULL",
+     "brief": "Fix a report that returns nothing because of a NULL.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "The referral team wants customers of Bukhara (`region_id = 7`) who have **never referred anybody**. `referred_by` holds the id of the customer who invited this customer.\n\nThe query in the editor runs without an error and returns **zero rows**. There should be 69. Find the reason and fix it.\n\n- `customer_id`, `first_name`, `last_name`, sorted by `customer_id`",
+     "starter": "SELECT customer_id, first_name, last_name\nFROM core.customers\nWHERE region_id = 7\n  AND customer_id NOT IN (SELECT referred_by FROM core.customers)\nORDER BY customer_id;",
+     "hints": [
+      "Run the subquery alone and look for a special value in the result.",
+      "`x NOT IN (..., NULL)` can never be TRUE.",
+      "Rewrite it as `NOT EXISTS` with a correlated subquery."
+     ],
+     "solution": "SELECT c.customer_id, c.first_name, c.last_name\nFROM core.customers AS c\nWHERE c.region_id = 7\n  AND NOT EXISTS (SELECT 1\n                  FROM core.customers AS r\n                  WHERE r.referred_by = c.customer_id)\nORDER BY c.customer_id;",
+     "explain": "Most customers were not referred, so the subquery's list contains NULLs. `5 NOT IN (1, 2, NULL)` means `5 <> 1 AND 5 <> 2 AND 5 <> NULL`, and the last part is UNKNOWN, so the whole condition is never TRUE. `NOT EXISTS` has no such problem. Adding `WHERE referred_by IS NOT NULL` inside the `NOT IN` also works, but it is easy to forget. This is one of the most popular interview traps.",
+     "pg": "PostgreSQL behaves exactly the same way, because this is standard SQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s05",
+     "type": "sql",
+     "title": "Big baskets, step by step",
+     "topic": "CTEs",
+     "brief": "Name each step of a query with common table expressions.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Rewrite nested logic as named steps. Using **CTEs**:\n\n1. `order_totals`: the total of each order **delivered** and placed **in 2026** (line total = `quantity * unit_price * (100 - discount_pct) / 100`)\n2. `big_orders`: those of at least **15,000,000**\n\nThen return one row per customer who has big orders:\n\n- `customer_id`, `big_orders` (count), `biggest` (largest total)\n- most big orders first, then `biggest` from high to low, then `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Write and test the first CTE as a normal query before you wrap it in `WITH ... AS (...)`.",
+      "Separate CTEs with a comma; only one `WITH` at the start.",
+      "The final SELECT groups `big_orders` by customer."
+     ],
+     "solution": "WITH order_totals AS (\n    SELECT o.order_id,\n           o.customer_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20260101'\n    GROUP BY o.order_id, o.customer_id\n),\nbig_orders AS (\n    SELECT order_id, customer_id, total\n    FROM order_totals\n    WHERE total >= 15000000\n)\nSELECT customer_id,\n       COUNT(*) AS big_orders,\n       MAX(total) AS biggest\nFROM big_orders\nGROUP BY customer_id\nORDER BY COUNT(*) DESC, MAX(total) DESC, customer_id;",
+     "explain": "Each CTE is a named intermediate result that the next one can use, so the query reads from top to bottom like a pipeline. SQL Server usually expands CTEs into one plan; they help the reader, not the optimizer. If a step is expensive and used several times, a temp table is the tool (day 8).",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s06",
+     "type": "sql",
+     "title": "Loyal every year",
+     "topic": "INTERSECT",
+     "brief": "Customers with delivered orders in each of three years.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Find the truly loyal: customers with at least one **delivered** order in **2024**, in **2025** and in **2026**.\n\nReturn `customer_id`, sorted. Use `INTERSECT`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Write one query per year that returns only `customer_id`.",
+      "Put `INTERSECT` between them and a single `ORDER BY` at the end."
+     ],
+     "solution": "SELECT customer_id\nFROM market.orders\nWHERE status = 'delivered' AND order_date >= '20240101' AND order_date < '20250101'\nINTERSECT\nSELECT customer_id\nFROM market.orders\nWHERE status = 'delivered' AND order_date >= '20250101' AND order_date < '20260101'\nINTERSECT\nSELECT customer_id\nFROM market.orders\nWHERE status = 'delivered' AND order_date >= '20260101'\nORDER BY customer_id;",
+     "explain": "`INTERSECT` keeps rows present in every input and removes duplicates by itself. The same result comes from `GROUP BY customer_id HAVING COUNT(DISTINCT YEAR(order_date)) = 3`, which is shorter and worth knowing as the second answer in an interview.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s07",
+     "type": "sql",
+     "title": "They stopped buying",
+     "topic": "EXCEPT",
+     "brief": "Customers active last year who have not come back.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "A win-back list: customers with a **delivered** order in **2025** but **no delivered order in 2026**.\n\nReturn only customers of the **Capital** macro zone (their own region, not the delivery region):\n\n- `customer_id`, `first_name`, `phone`, sorted by `customer_id`\n\nBuild the id list with `EXCEPT`, then join it to the customers.",
+     "starter": "-- Your query",
+     "hints": [
+      "`2025 buyers EXCEPT 2026 buyers` gives the ids.",
+      "Put that into a CTE and join `core.customers` and `core.regions`."
+     ],
+     "solution": "WITH lapsed AS (\n    SELECT customer_id\n    FROM market.orders\n    WHERE status = 'delivered' AND order_date >= '20250101' AND order_date < '20260101'\n    EXCEPT\n    SELECT customer_id\n    FROM market.orders\n    WHERE status = 'delivered' AND order_date >= '20260101'\n)\nSELECT c.customer_id, c.first_name, c.phone\nFROM lapsed AS l\nJOIN core.customers AS c ON c.customer_id = l.customer_id\nJOIN core.regions AS r ON r.region_id = c.region_id\nWHERE r.macro_zone = 'Capital'\nORDER BY c.customer_id;",
+     "explain": "`EXCEPT` returns the distinct rows of the first query that are missing from the second; the order of the two matters. A set operator compares whole rows, so keep the column list down to the key and join the details afterwards. Data engineers use exactly this shape to compare a source table with its copy.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-s08",
+     "type": "sql",
+     "title": "One timeline",
+     "topic": "UNION ALL",
+     "brief": "Combine orders, reviews and wallet activity into one event list.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Support wants to see everything customer **1131** did in **June 2026** in one list. Combine two sources:\n\n- orders: `event_type` = `order`, `event_date` = the date of the order (without time), `reference_id` = `order_id`\n- reviews: `event_type` = `review`, `event_date` = `review_date`, `reference_id` = `review_id`\n\nReturn `event_date`, `event_type`, `reference_id`, sorted by `event_date`, then `event_type`, then `reference_id`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Both SELECTs need the same number of columns in the same order.",
+      "Name the columns in the first SELECT only.",
+      "`UNION ALL` between them, one `ORDER BY` at the end."
+     ],
+     "solution": "SELECT CAST(order_date AS DATE) AS event_date,\n       'order' AS event_type,\n       order_id AS reference_id\nFROM market.orders\nWHERE customer_id = 1131\n  AND order_date >= '20260601' AND order_date < '20260701'\nUNION ALL\nSELECT review_date, 'review', review_id\nFROM market.reviews\nWHERE customer_id = 1131\n  AND review_date >= '20260601' AND review_date < '20260701'\nORDER BY event_date, event_type, reference_id;",
+     "explain": "`UNION ALL` stacks results on top of each other. The column names come from the first query, and the types must be compatible position by position. Plain `UNION` would also sort and remove duplicates, which costs work and could silently merge two real events. Use `UNION ALL` unless you specifically need distinct rows.",
+     "pg": "Same query; you can write `order_date::date` instead of the CAST.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "NULL and the set operators",
+     "topic": "NOT IN, UNION",
+     "minutes": 4,
+     "ticket": "Three small questions about behaviour that surprises people. Answer before you test.",
+     "questions": [
+      {
+       "prompt": "How many rows does this return?\n\n```\nSELECT v FROM (VALUES (1), (2), (3)) AS t(v)\nWHERE v NOT IN (SELECT x FROM (VALUES (1), (NULL)) AS s(x));\n```",
+       "type": "value",
+       "accept": [
+        "0",
+        "zero",
+        "none"
+       ],
+       "explain": "`2 NOT IN (1, NULL)` is `2 <> 1 AND 2 <> NULL`, which is UNKNOWN. No row ever qualifies."
+      },
+      {
+       "prompt": "How many rows does this return?\n\n```\nSELECT v FROM (VALUES (1), (1), (2), (NULL), (NULL)) AS a(v)\nUNION\nSELECT v FROM (VALUES (2), (3)) AS b(v);\n```",
+       "type": "value",
+       "accept": [
+        "4"
+       ],
+       "explain": "UNION removes duplicates and treats two NULLs as equal: 1, 2, 3 and one NULL."
+      },
+      {
+       "prompt": "Which statement about CTEs in SQL Server is correct?",
+       "type": "choice",
+       "options": [
+        "It lives only for the one statement that follows it",
+        "It is stored in tempdb until the session ends",
+        "It always runs faster than a subquery"
+       ],
+       "answer": 0,
+       "explain": "A CTE is a name for a query inside a single statement. It is not materialised by itself, so referencing it twice can mean running it twice."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: functions that survive real data",
+   "cheat": "```\ndef load(path, *, sep=\",\", limit=None):      # after * : keyword-only arguments\ndef total(*amounts):                          # amounts is a tuple\ndef build(**columns):                         # columns is a dict\nload(\"a.csv\", **{\"sep\": \";\"})                 # unpack a dict into keyword arguments\n\ndef f(items=None):                            # never use a list or dict as a default value\n    items = [] if items is None else items\n\ntry:\n    value = int(text)\nexcept ValueError as error:                   # catch the narrowest exception you can handle\n    raise BadRow(f\"line {n}: {text!r}\") from error\nelse:                                         # runs when no exception was raised\n    save(value)\nfinally:                                      # always runs\n    connection.close()\n\nclass BadRow(Exception):                      # your own exception type\n    pass\n```\n\n- A **closure** is a function that remembers variables of the function that created it. Use `nonlocal` to assign to them.\n- Names are looked up in this order: local, enclosing function, module (global), built-in.\n- Functions are values: put them in lists and dicts, pass them as arguments.",
+   "tasks": [
+    {
+     "id": "d04-p01",
+     "type": "python",
+     "title": "Build a filter clause",
+     "topic": "keyword arguments, **kwargs",
+     "brief": "Turn keyword arguments into a parameterised WHERE clause.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Loaders often need a query with optional filters. Write `build_where(**filters)` that returns a tuple `(clause, params)`:\n\n- each keyword becomes `name = ?`, joined with ` AND `, in the order given\n- `params` is the list of values in the same order\n- filters whose value is `None` are skipped\n- a list or tuple value becomes `name IN (?, ?, ...)` and adds all its values\n- no filters at all: return `(\"\", [])`; otherwise the clause starts with `WHERE `\n\n```\nbuild_where(region_id=9, status=[\"paid\", \"delivered\"], promo=None)\n->  (\"WHERE region_id = ? AND status IN (?, ?)\", [9, \"paid\", \"delivered\"])\n```",
+     "starter": "def build_where(**filters):\n    pass",
+     "hints": [
+      "`filters` is an ordinary dict: loop over `.items()`.",
+      "`isinstance(value, (list, tuple))` tells you when to build an IN list.",
+      "Collect the pieces in a list and join them with ' AND ' at the end."
+     ],
+     "tests": [
+      {
+       "name": "one filter",
+       "code": "expect(build_where(region_id=9), ('WHERE region_id = ?', [9]), 'build_where(region_id=9)')"
+      },
+      {
+       "name": "list value and None",
+       "code": "expect(build_where(region_id=9, status=['paid', 'delivered'], promo=None), ('WHERE region_id = ? AND status IN (?, ?)', [9, 'paid', 'delivered']), 'build_where(...)')"
+      },
+      {
+       "name": "no filters",
+       "code": "expect(build_where(), ('', []), 'build_where()')"
+      },
+      {
+       "name": "only None filters",
+       "code": "expect(build_where(a=None), ('', []), 'build_where(a=None)')"
+      },
+      {
+       "name": "zero and False are real values",
+       "code": "expect(build_where(stock=0, active=False), ('WHERE stock = ? AND active = ?', [0, False]), 'build_where(stock=0, active=False)')"
+      },
+      {
+       "name": "tuple works too",
+       "code": "expect(build_where(id=(1, 2, 3)), ('WHERE id IN (?, ?, ?)', [1, 2, 3]), 'build_where(id=(1, 2, 3))')"
+      }
+     ],
+     "solution": "def build_where(**filters):\n    parts, params = [], []\n    for name, value in filters.items():\n        if value is None:\n            continue\n        if isinstance(value, (list, tuple)):\n            marks = \", \".join(\"?\" for _ in value)\n            parts.append(f\"{name} IN ({marks})\")\n            params.extend(value)\n        else:\n            parts.append(f\"{name} = ?\")\n            params.append(value)\n    if not parts:\n        return \"\", []\n    return \"WHERE \" + \" AND \".join(parts), params",
+     "explain": "`**filters` collects the keyword arguments into a dict that keeps their order. Compare with `is None`, not with `if not value`, or you would drop the perfectly valid values `0` and `False`. Question marks with a separate list of values is how pyodbc receives parameters, and it is also the protection against SQL injection."
+    },
+    {
+     "id": "d04-p02",
+     "type": "python",
+     "kind": "fix",
+     "title": "The list that remembers",
+     "topic": "mutable default arguments",
+     "brief": "Fix a function whose default argument keeps old data.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "`add_error` collects error messages. When it is called without a list, it should start a **new** list. Instead, messages from earlier calls keep coming back.\n\n```\nadd_error(\"bad date\")    ->  [\"bad date\"]\nadd_error(\"no phone\")    ->  [\"no phone\"]        # today it returns both messages\n```\n\nFix it. When a list is passed in, it must still be extended and returned.",
+     "starter": "def add_error(message, errors=[]):\n    errors.append(message)\n    return errors",
+     "hints": [
+      "When does Python create the `[]` in the function header?",
+      "Use `errors=None` and create the list inside the function.",
+      "Test with `is None`, not with `if not errors`."
+     ],
+     "tests": [
+      {
+       "name": "two independent calls",
+       "code": "add_error('bad date')\nexpect(add_error('no phone'), ['no phone'], 'second call without a list')"
+      },
+      {
+       "name": "passing a list",
+       "code": "mine = ['a']\nexpect(add_error('b', mine), ['a', 'b'], \"add_error('b', ['a'])\")"
+      },
+      {
+       "name": "the passed list itself is extended",
+       "code": "mine = ['a']\nadd_error('b', mine)\nexpect(mine, ['a', 'b'], 'the list you passed in')"
+      },
+      {
+       "name": "an empty list you pass in is used too",
+       "code": "mine = []\nadd_error('x', mine)\nexpect(mine, ['x'], 'your own empty list')"
+      }
+     ],
+     "solution": "def add_error(message, errors=None):\n    if errors is None:\n        errors = []\n    errors.append(message)\n    return errors",
+     "explain": "Default values are created **once**, when the `def` line runs, and then shared by all calls. A list default therefore accumulates. The standard cure is `None` as the default and a new list inside. Testing `if not errors` instead of `is None` would be a second bug: it would ignore an empty list that the caller passed on purpose."
+    },
+    {
+     "id": "d04-p03",
+     "type": "python",
+     "title": "Sort by several rules",
+     "topic": "sorted with a tuple key",
+     "brief": "Rank orders by status priority, then amount.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `work_queue(orders)`. Each order is a dict with `id`, `status` and `amount`. Return the list of ids in the order an operator should handle them:\n\n1. `processing` first, then `shipped`, then everything else\n2. inside a status, the largest `amount` first\n3. ties by `id`, smallest first\n\nDo not modify the input list.",
+     "starter": "def work_queue(orders):\n    pass",
+     "hints": [
+      "The key can be a tuple: `(priority, -amount, id)`.",
+      "A small dict with `.get(status, 2)` gives the priority."
+     ],
+     "tests": [
+      {
+       "name": "status before amount",
+       "code": "expect(work_queue([{'id': 1, 'status': 'shipped', 'amount': 900}, {'id': 2, 'status': 'processing', 'amount': 100}, {'id': 3, 'status': 'delivered', 'amount': 5000}]), [2, 1, 3], 'work_queue(orders)')"
+      },
+      {
+       "name": "amount inside a status, ties by id",
+       "code": "expect(work_queue([{'id': 7, 'status': 'processing', 'amount': 100}, {'id': 4, 'status': 'processing', 'amount': 100}, {'id': 5, 'status': 'processing', 'amount': 300}]), [5, 4, 7], 'work_queue(orders)')"
+      },
+      {
+       "name": "other statuses share the last place",
+       "code": "expect(work_queue([{'id': 1, 'status': 'returned', 'amount': 10}, {'id': 2, 'status': 'cancelled', 'amount': 20}]), [2, 1], 'work_queue(orders)')"
+      },
+      {
+       "name": "the input is untouched",
+       "code": "data = [{'id': 2, 'status': 'shipped', 'amount': 1}, {'id': 1, 'status': 'processing', 'amount': 1}]\nwork_queue(data)\nexpect([o['id'] for o in data], [2, 1], 'order of the input list')"
+      },
+      {
+       "name": "empty list",
+       "code": "expect(work_queue([]), [], 'work_queue([])')"
+      }
+     ],
+     "solution": "PRIORITY = {\"processing\": 0, \"shipped\": 1}\n\n\ndef work_queue(orders):\n    ranked = sorted(orders, key=lambda o: (PRIORITY.get(o[\"status\"], 2), -o[\"amount\"], o[\"id\"]))\n    return [o[\"id\"] for o in ranked]",
+     "explain": "Python compares tuples element by element, so a tuple key expresses \"first by this, then by that\". The minus sign reverses the direction for one numeric part only. `sorted` returns a new list, while `list.sort()` would change the caller's data."
+    },
+    {
+     "id": "d04-p04",
+     "type": "python",
+     "title": "Make a counter",
+     "topic": "closures and nonlocal",
+     "brief": "Write a function that builds independent id generators.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Write `make_id_generator(prefix, start=1)` that returns a **function**. Each call of that function returns the next id:\n\n```\nnext_id = make_id_generator(\"ORD\")\nnext_id()  ->  \"ORD-0001\"\nnext_id()  ->  \"ORD-0002\"\n```\n\nThe number has at least 4 digits. Two generators must not influence each other. Do not use a global variable or a class.",
+     "starter": "def make_id_generator(prefix, start=1):\n    pass",
+     "hints": [
+      "Define a function inside the function and return it without calling it.",
+      "To change `current` from the inner function, declare it `nonlocal`.",
+      "`f'{n:04d}'` pads with zeros to four digits."
+     ],
+     "tests": [
+      {
+       "name": "counts up",
+       "code": "g = make_id_generator('ORD')\nexpect([g(), g(), g()], ['ORD-0001', 'ORD-0002', 'ORD-0003'], 'three calls')"
+      },
+      {
+       "name": "start value",
+       "code": "g = make_id_generator('PAY', start=99)\nexpect([g(), g()], ['PAY-0099', 'PAY-0100'], 'start=99')"
+      },
+      {
+       "name": "generators are independent",
+       "code": "a = make_id_generator('A'); b = make_id_generator('B')\na(); a()\nexpect(b(), 'B-0001', 'first id of the second generator')\nexpect(a(), 'A-0003', 'third id of the first generator')"
+      },
+      {
+       "name": "more than four digits",
+       "code": "g = make_id_generator('X', start=12345)\nexpect(g(), 'X-12345', 'start=12345')"
+      }
+     ],
+     "solution": "def make_id_generator(prefix, start=1):\n    current = start - 1\n\n    def next_id():\n        nonlocal current\n        current += 1\n        return f\"{prefix}-{current:04d}\"\n\n    return next_id",
+     "explain": "The inner function keeps access to `current` after `make_id_generator` has returned: that is a closure. `nonlocal` says that the assignment belongs to the enclosing function's variable; without it Python would create a new local name and fail with `UnboundLocalError`. Decorators (day 12) are built on the same idea."
+    },
+    {
+     "id": "d04-p05",
+     "type": "python",
+     "title": "Your own exception",
+     "topic": "custom exceptions, raise ... from",
+     "brief": "Convert rows with an error type that says what went wrong and where.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "Create an exception class `RowError` (a subclass of `Exception`) with the attributes `line_no` and `reason`. `str(error)` must be `line 7: amount is not a number`.\n\nThen write `parse_amounts(lines)`. Each line is `id,amount`. Return a dict `{id: amount}` with `int` ids and `float` amounts. Line numbers start at **1**. Raise `RowError`:\n\n- `expected 2 fields` when the line does not have exactly two fields\n- `id is not a number`\n- `amount is not a number`\n- `duplicate id 5` when an id appears again",
+     "starter": "class RowError(Exception):\n    pass\n\n\ndef parse_amounts(lines):\n    pass",
+     "hints": [
+      "`super().__init__(message)` sets the text that `str(error)` returns.",
+      "`enumerate(lines, start=1)` gives line numbers.",
+      "Use one small `try` per conversion so that you know which field failed."
+     ],
+     "tests": [
+      {
+       "name": "clean input",
+       "code": "expect(parse_amounts(['1,10.5', ' 2 , 20']), {1: 10.5, 2: 20.0}, \"parse_amounts(['1,10.5', ' 2 , 20'])\")"
+      },
+      {
+       "name": "bad amount",
+       "code": "try:\n    parse_amounts(['1,10', '2,abc'])\nexcept RowError as e:\n    expect((e.line_no, e.reason, str(e)), (2, 'amount is not a number', 'line 2: amount is not a number'), 'the RowError')\nelse:\n    raise AssertionError('no RowError was raised for the line 2,abc')"
+      },
+      {
+       "name": "bad id",
+       "code": "try:\n    parse_amounts(['x,10'])\nexcept RowError as e:\n    expect(str(e), 'line 1: id is not a number', 'str(error)')\nelse:\n    raise AssertionError('no RowError was raised for x,10')"
+      },
+      {
+       "name": "wrong number of fields",
+       "code": "try:\n    parse_amounts(['1,2,3'])\nexcept RowError as e:\n    expect(str(e), 'line 1: expected 2 fields', 'str(error)')\nelse:\n    raise AssertionError('no RowError was raised for 1,2,3')"
+      },
+      {
+       "name": "duplicate id",
+       "code": "try:\n    parse_amounts(['5,1', '6,1', '5,2'])\nexcept RowError as e:\n    expect(str(e), 'line 3: duplicate id 5', 'str(error)')\nelse:\n    raise AssertionError('no RowError was raised for a duplicate id')"
+      },
+      {
+       "name": "RowError is an Exception",
+       "code": "expect_true(issubclass(RowError, Exception), 'RowError must inherit from Exception')"
+      }
+     ],
+     "solution": "class RowError(Exception):\n    def __init__(self, line_no, reason):\n        super().__init__(f\"line {line_no}: {reason}\")\n        self.line_no = line_no\n        self.reason = reason\n\n\ndef parse_amounts(lines):\n    result = {}\n    for line_no, line in enumerate(lines, start=1):\n        parts = line.split(\",\")\n        if len(parts) != 2:\n            raise RowError(line_no, \"expected 2 fields\")\n        try:\n            key = int(parts[0])\n        except ValueError as error:\n            raise RowError(line_no, \"id is not a number\") from error\n        try:\n            amount = float(parts[1])\n        except ValueError as error:\n            raise RowError(line_no, \"amount is not a number\") from error\n        if key in result:\n            raise RowError(line_no, f\"duplicate id {key}\")\n        result[key] = amount\n    return result",
+     "explain": "A `ValueError: could not convert string to float` at 3 a.m. tells nobody which row was bad. A domain exception with a line number does, and the caller can catch `RowError` without also catching real programming errors. `raise ... from error` keeps the original cause in the traceback."
+    },
+    {
+     "id": "d04-p06",
+     "type": "python",
+     "title": "Try again",
+     "topic": "retry logic, functions as arguments",
+     "brief": "Call an unreliable function up to N times.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "Networks fail. Write `call_with_retry(func, attempts=3, errors=(ConnectionError,), wait=None)`:\n\n- call `func()` and return its result\n- if it raises one of the exception types in `errors`, try again, up to `attempts` calls in total\n- after the last failed attempt, let the exception through\n- any other exception type goes straight through, without a retry\n- between attempts, if `wait` is given, call `wait(attempt_number)` where the first failed attempt is number 1. Do not call it after the last failure",
+     "starter": "def call_with_retry(func, attempts=3, errors=(ConnectionError,), wait=None):\n    pass",
+     "hints": [
+      "A `for attempt in range(1, attempts + 1)` loop with `try: return func()` inside.",
+      "In the `except` block: last attempt, then a bare `raise`; otherwise wait and let the loop continue."
+     ],
+     "tests": [
+      {
+       "name": "succeeds at once",
+       "code": "expect(call_with_retry(lambda: 42), 42, 'call_with_retry(lambda: 42)')"
+      },
+      {
+       "name": "third attempt works",
+       "code": "calls = []\ndef flaky():\n    calls.append(1)\n    if len(calls) < 3:\n        raise ConnectionError('down')\n    return 'ok'\nexpect(call_with_retry(flaky), 'ok', 'result')\nexpect(len(calls), 3, 'number of calls')"
+      },
+      {
+       "name": "gives up after the last attempt",
+       "code": "calls = []\ndef dead():\n    calls.append(1)\n    raise ConnectionError('down')\nexpect_raises(ConnectionError, lambda: call_with_retry(dead, attempts=4))\nexpect(len(calls), 4, 'number of calls')"
+      },
+      {
+       "name": "other errors are not retried",
+       "code": "calls = []\ndef broken():\n    calls.append(1)\n    raise ValueError('bug')\nexpect_raises(ValueError, lambda: call_with_retry(broken))\nexpect(len(calls), 1, 'number of calls')"
+      },
+      {
+       "name": "wait is called between attempts only",
+       "code": "waits = []\ndef dead():\n    raise TimeoutError()\nexpect_raises(TimeoutError, lambda: call_with_retry(dead, attempts=3, errors=(TimeoutError,), wait=waits.append))\nexpect(waits, [1, 2], 'calls of wait')"
+      }
+     ],
+     "solution": "def call_with_retry(func, attempts=3, errors=(ConnectionError,), wait=None):\n    for attempt in range(1, attempts + 1):\n        try:\n            return func()\n        except errors:\n            if attempt == attempts:\n                raise\n            if wait is not None:\n                wait(attempt)",
+     "explain": "`except errors:` accepts a tuple of exception classes held in a variable. A bare `raise` re-raises the current exception with its original traceback. Passing `wait` in as a function keeps the code testable: production passes something that sleeps `2 ** attempt` seconds, the test passes `list.append`."
+    },
+    {
+     "id": "d04-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Scope and unpacking",
+     "topic": "scope, *args, late binding",
+     "minutes": 4,
+     "ticket": "Read carefully and answer without running the code.\n\n```python\ndef show(first, *rest, sep=\"-\"):\n    return sep.join([first, *rest])\n\nprint(show(\"a\", \"b\", \"c\", sep=\"+\"))\n\nfuncs = [lambda: i for i in range(3)]\nprint([f() for f in funcs])\n```",
+     "questions": [
+      {
+       "prompt": "What does the first `print` show?",
+       "type": "value",
+       "accept": [
+        "a+b+c"
+       ],
+       "explain": "`rest` is `('b', 'c')`, and `[first, *rest]` rebuilds the full list. `sep` can only be passed by keyword because it stands after `*rest`."
+      },
+      {
+       "prompt": "What does the second `print` show?",
+       "type": "choice",
+       "options": [
+        "[2, 2, 2]",
+        "[0, 1, 2]",
+        "NameError"
+       ],
+       "answer": 0,
+       "explain": "The lambdas do not store the value of `i`; they look it up when they are called, and by then the loop has finished with `i = 2`. `lambda i=i: i` would freeze the current value."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d04-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between IN and EXISTS? When would you prefer NOT EXISTS?",
+       "a": "`IN` compares a value with a list; `EXISTS` asks whether a correlated subquery returns at least one row. For the positive form, modern optimizers usually produce the same plan (a semi join).\n\nThe negative form is where it matters: `NOT IN` returns no rows at all if the list contains a NULL, because `x <> NULL` is unknown. `NOT EXISTS` is safe with NULLs and is the version I use by default.",
+       "topic": "subqueries"
+      },
+      {
+       "q": "What is a CTE, and how is it different from a temp table?",
+       "a": "A CTE is a named query that exists only for the next statement. It improves readability and allows recursion, but it is not stored: if I reference it twice, it may be executed twice.\n\nA temp table (`#t`) is a real table in tempdb. It keeps its rows for the session, has statistics and can be indexed. I choose a temp table when an intermediate result is expensive and reused, or when the optimizer needs better row estimates.",
+       "topic": "cte"
+      },
+      {
+       "q": "What is the difference between UNION and UNION ALL?",
+       "a": "Both stack two results with compatible columns. `UNION` also removes duplicate rows, which needs a sort or a hash over the whole result. `UNION ALL` keeps everything and is cheaper.\n\nI use `UNION ALL` by default and `UNION` only when duplicates are possible and unwanted. In pipelines, an accidental `UNION` can hide real duplicate records.",
+       "topic": "set operators"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d04-b01",
+     "type": "sql",
+     "title": "Customer value tiers",
+     "topic": "several CTEs, CASE, LEFT JOIN",
+     "brief": "Classify all customers by delivered revenue and summarise the tiers.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "The loyalty team needs a summary of **all 1,500 customers** by the revenue of their **delivered** orders:\n\n| tier | revenue |\n|---|---|\n| platinum | 50,000,000 or more |\n| gold | 10,000,000 up to 50,000,000 |\n| silver | 1,000,000 up to 10,000,000 |\n| bronze | above 0, under 1,000,000 |\n| none | no delivered order |\n\nReturn one row per tier:\n\n- `tier`\n- `customers`: number of customers\n- `revenue`: total revenue of the tier (0 for `none`)\n- `revenue_pct`: share of the total revenue in percent, rounded to **1** decimal\n\nSort by `revenue` from high to low, then `tier`.",
+     "starter": "-- Your query",
+     "hints": [
+      "First CTE: delivered revenue per `customer_id`.",
+      "Second CTE: all customers LEFT JOIN the first, with a CASE for the tier.",
+      "For the percentage divide by `(SELECT SUM(revenue) FROM tiered)`.",
+      "Multiply by `100.0` before dividing."
+     ],
+     "solution": "WITH customer_revenue AS (\n    SELECT o.customer_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    WHERE o.status = 'delivered'\n    GROUP BY o.customer_id\n),\ntiered AS (\n    SELECT c.customer_id,\n           ISNULL(r.revenue, 0) AS revenue,\n           CASE WHEN r.revenue >= 50000000 THEN 'platinum'\n                WHEN r.revenue >= 10000000 THEN 'gold'\n                WHEN r.revenue >= 1000000  THEN 'silver'\n                WHEN r.revenue > 0         THEN 'bronze'\n                ELSE 'none'\n           END AS tier\n    FROM core.customers AS c\n    LEFT JOIN customer_revenue AS r ON r.customer_id = c.customer_id\n)\nSELECT tier,\n       COUNT(*) AS customers,\n       SUM(revenue) AS revenue,\n       CAST(ROUND(100.0 * SUM(revenue) / (SELECT SUM(revenue) FROM tiered), 1) AS DECIMAL(5,1)) AS revenue_pct\nFROM tiered\nGROUP BY tier\nORDER BY SUM(revenue) DESC, tier;",
+     "explain": "Three clear steps: revenue per customer, a tier for every customer (the LEFT JOIN keeps those without orders), and the summary. The scalar subquery reads the same CTE again to get the grand total. Comparisons with NULL are never true, so customers without revenue fall through to `ELSE`. Notice how few customers bring most of the money; that is a finding worth saying out loud in an interview.",
+     "pg": "Same structure with `COALESCE` instead of `ISNULL`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d04-b02",
+     "type": "python",
+     "title": "A validation engine",
+     "topic": "functions as data, exceptions, reports",
+     "brief": "Run a list of named rules over rows and report the failures.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Data checks should be data, not a wall of `if` statements. Write `validate(rows, rules)`.\n\n- `rows` is a list of dicts\n- `rules` is a list of tuples `(name, check)`, where `check` is a function that takes a row and returns something truthy when the row is fine\n\nReturn a dict with:\n\n- `valid`: the list of rows that pass **all** rules\n- `errors`: a list of `(row_number, rule_name)` for every failed rule, in row order, then rule order. Row numbers start at 1\n- `summary`: a dict `{rule_name: number_of_failures}` with **every** rule, including those with 0\n\nIf a check raises an exception (a missing key, a wrong type), the rule counts as **failed** for that row; the run must not stop.\n\nAlso write the factory `in_range(field, low, high)` that returns a check for `low <= row[field] <= high`.",
+     "starter": "def in_range(field, low, high):\n    pass\n\n\ndef validate(rows, rules):\n    pass",
+     "hints": [
+      "`in_range` returns an inner function that remembers `field`, `low` and `high`.",
+      "Start the summary with 0 for every rule before the loop.",
+      "Wrap only the call `check(row)` in try/except."
+     ],
+     "tests": [
+      {
+       "name": "all rows valid",
+       "code": "expect(validate([{'q': 1}], [('qty', in_range('q', 1, 10))]), {'valid': [{'q': 1}], 'errors': [], 'summary': {'qty': 0}}, 'validate(...)')"
+      },
+      {
+       "name": "limits are inclusive",
+       "code": "r = in_range('q', 1, 10)\nexpect([bool(r({'q': v})) for v in (0, 1, 10, 11)], [False, True, True, False], 'in_range at 0, 1, 10, 11')"
+      },
+      {
+       "name": "errors in row then rule order",
+       "code": "rules = [('has name', lambda r: r['name']), ('qty', in_range('q', 1, 10))]\nrows = [{'name': 'a', 'q': 5}, {'name': '', 'q': 50}, {'name': 'c', 'q': 0}]\nexpect(validate(rows, rules), {'valid': [{'name': 'a', 'q': 5}], 'errors': [(2, 'has name'), (2, 'qty'), (3, 'qty')], 'summary': {'has name': 1, 'qty': 2}}, 'validate(rows, rules)')"
+      },
+      {
+       "name": "a check that crashes counts as a failure",
+       "code": "rules = [('qty', in_range('q', 1, 10))]\nexpect(validate([{}, {'q': 'x'}, {'q': 3}], rules), {'valid': [{'q': 3}], 'errors': [(1, 'qty'), (2, 'qty')], 'summary': {'qty': 2}}, 'rows with a missing key and a wrong type')"
+      },
+      {
+       "name": "no rows",
+       "code": "expect(validate([], [('x', lambda r: True)]), {'valid': [], 'errors': [], 'summary': {'x': 0}}, 'validate([], rules)')"
+      }
+     ],
+     "solution": "def in_range(field, low, high):\n    def check(row):\n        return low <= row[field] <= high\n    return check\n\n\ndef validate(rows, rules):\n    valid, errors = [], []\n    summary = {name: 0 for name, _ in rules}\n    for row_no, row in enumerate(rows, start=1):\n        failed = False\n        for name, check in rules:\n            try:\n                ok = check(row)\n            except Exception:\n                ok = False\n            if not ok:\n                failed = True\n                errors.append((row_no, name))\n                summary[name] += 1\n        if not failed:\n            valid.append(row)\n    return {\"valid\": valid, \"errors\": errors, \"summary\": summary}",
+     "explain": "Rules are plain (name, function) pairs, so adding a check means adding a line to a list. `in_range` is a closure that produces such functions. Catching the broad `Exception` is justified here, because a crashing check is a data problem for this row, and the result is recorded instead of hidden. Tools like Great Expectations are built on this idea."
+    }
+   ]
+  }
+ ]
+}

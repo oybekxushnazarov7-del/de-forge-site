@@ -109,11 +109,13 @@
   gh.setAuto = function (on) { const c = gh.conf(); if (c) { c.auto = !!on; saveConf(c); if (on) gh.kick(); } };
 
   /* ---------- what to publish ---------- */
+  const folderOf = (t) => (t.type === "sql" ? "sql" : t.type === "project" ? "project" : "python");
+  const publishable = (t) => t.type === "sql" || t.type === "python" || t.type === "project";
   function fileFor(t) {
     const day = gh.course.dayOf[t.id];
     const ext = t.type === "sql" ? "sql" : "py";
     const folder = "day-" + String(day.n).padStart(2, "0") + "-" + (day.slug || DF.slug(day.title));
-    return folder + "/" + (t.type === "sql" ? "sql" : "python") + "/" + String(t.ordinal).padStart(2, "0") + "-" + DF.slug(t.title) + "." + ext;
+    return folder + "/" + folderOf(t) + "/" + String(t.ordinal).padStart(2, "0") + "-" + DF.slug(t.title) + "." + ext;
   }
   function wrap(text, width, indent) {
     const words = String(text || "").replace(/\s+/g, " ").trim().split(" ");
@@ -127,7 +129,11 @@
     const day = gh.course.dayOf[t.id];
     const solved = DF.ymd(d.at ? new Date(d.at) : new Date());
     const code = String(d.code || "").replace(/\r\n/g, "\n").replace(/\s+$/, "") + "\n";
-    const kind = t.type === "sql" ? "SQL" : "Python";
+    const kind = t.type === "sql" ? "SQL" : t.type === "project" ? "Project" : "Python";
+    if (t.type === "project") {
+      const note = "Day " + day.n + ", " + t.title + "\nTopic  : " + (t.topic || day.title) + "\nBrief  : " + wrap(t.brief || "", 84, "         ") + "\nSolved : " + solved + " on DE Forge (the loaded data was checked in SQL Server)";
+      return note.split("\n").map((l) => "# " + l).join("\n") + "\n\n" + code;
+    }
     const head = [
       "Day " + day.n + ", " + kind + " task " + t.ordinal + ": " + t.title,
       "Topic  : " + (t.topic || day.title),
@@ -142,7 +148,14 @@
     const C = gh.course, S = DF.store;
     const rows = [];
     let total = 0, sec = 0;
-    const activeDays = new Set(), topics = { sql: [], python: [] };
+    const activeDays = new Set(), skills = [], projects = [];
+    C.allTasks.forEach((t) => {
+      const d = S.get(t.id);
+      if (t.type !== "project" || d.st !== "solved") return;
+      if (d.at) activeDays.add(DF.ymd(new Date(d.at)));
+      const name = t.title.replace(/^Project: /, "");
+      projects.push("- **" + name.charAt(0).toUpperCase() + name.slice(1) + "** (day " + C.dayOf[t.id].n + "): " + (t.brief || "") + (d.code ? " See `" + fileFor(t) + "`." : ""));
+    });
     C.days.forEach((day) => {
       const tasks = (C.tasksOfDay[day.id] || []).filter((t) => t.type === "sql" || t.type === "python");
       if (!tasks.length) return;
@@ -155,9 +168,9 @@
         if (t.type === "sql") sqlDone++; else pyDone++;
         const when = d.at ? DF.ymd(new Date(d.at)) : "";
         if (when) { activeDays.add(when); if (when > last) last = when; }
-        if (t.topic && topics[t.type].indexOf(t.topic) < 0) topics[t.type].push(t.topic);
       });
       if (!sqlDone && !pyDone) return;
+      if (day.sql && day.py && !/^timed|^hard timed/.test(day.sql)) skills.push("| " + String(day.n).padStart(2, "0") + " | " + (sqlDone ? day.sql : "") + " | " + (pyDone ? day.py : "") + " |");
       const nSql = tasks.filter((t) => t.type === "sql").length, nPy = tasks.length - nSql;
       rows.push("| " + String(day.n).padStart(2, "0") + " | " + day.title + " | " + (nSql ? sqlDone + " / " + nSql : "-") + " | " + (nPy ? pyDone + " / " + nPy : "-") + " | " + last + " |");
     });
@@ -170,16 +183,14 @@
       "| Day | Focus | SQL | Python | Last solved |", "|-----|-------|-----|--------|-------------|",
     ].concat(rows.length ? rows : ["| - | Just getting started | - | - | - |"]);
     out.push("", "**Total:** " + total + " task" + (total === 1 ? "" : "s") + " solved, " + DF.fmtHours(sec) + " hours of focused practice, " + activeDays.size + " active day" + (activeDays.size === 1 ? "" : "s") + ".", "");
-    if (topics.sql.length || topics.python.length) {
-      out.push("## Topics covered so far", "");
-      if (topics.sql.length) out.push("**SQL:** " + topics.sql.join(", ") + ".", "");
-      if (topics.python.length) out.push("**Python:** " + topics.python.join(", ") + ".", "");
-    }
+    if (projects.length) out.push("## Projects", "", ...projects, "");
+    if (skills.length) out.push("## Topics covered so far", "", "| Day | SQL | Python |", "|-----|-----|--------|", ...skills, "");
     out.push("## How this repository is organised", "",
       "- `day-NN-topic/sql/` holds the T-SQL solutions, one file per task.",
       "- `day-NN-topic/python/` holds the Python solutions, one file per task.",
+      "- `day-NN-topic/project/` holds the larger scripts I wrote in VS Code against the real server.",
       "- Each file starts with the task title, its topic and the date it was solved.", "",
-      "The practice database models a fictional Uzbek super-app (marketplace, payments and HR) with about 48,000 rows.", "");
+      "The practice database models a fictional Uzbek super-app (marketplace, payments and HR) with about 50,000 rows, and an event log with 200,000 rows for performance work.", "");
     return out.join("\n");
   }
 
@@ -217,7 +228,7 @@
     if (!gh.course) return [];
     const out = [];
     gh.course.allTasks.forEach((t) => {
-      if (t.type !== "sql" && t.type !== "python") return;
+      if (!publishable(t)) return;
       const d = DF.store.get(t.id);
       if (d.st === "solved" && d.code && DF.hash(d.code) !== d.gh) out.push(t);
     });
@@ -240,11 +251,11 @@
         const c = gh.conf();
         if (!c || !c.token) break;
         const t = list[0], d = DF.store.get(t.id), day = gh.course.dayOf[t.id];
-        const scope = "day-" + String(day.n).padStart(2, "0") + "/" + (t.type === "sql" ? "sql" : "python");
-        const subject = t.title.charAt(0).toLowerCase() + t.title.slice(1);
+        const scope = "day-" + String(day.n).padStart(2, "0") + "/" + folderOf(t);
+        const title = t.title.replace(/^Project: /, ""), subject = title.charAt(0).toLowerCase() + title.slice(1);
         const first = !d.gh;
         const message = (first ? "feat(" + scope + "): " + subject : "refactor(" + scope + "): rework " + subject)
-          + "\n\n" + (t.type === "sql" ? "SQL" : "Python") + " task " + t.ordinal + " of day " + day.n + (t.topic ? ". Topic: " + t.topic + "." : ".");
+          + "\n\n" + (t.type === "sql" ? "SQL" : t.type === "project" ? "Project" : "Python") + " task " + t.ordinal + " of day " + day.n + (t.topic ? ". Topic: " + t.topic + "." : ".");
         const solvedAt = d.at ? Date.parse(d.at) : Date.now();
         const backdate = first && Date.now() - solvedAt > 10 * 60 * 1000 ? new Date(solvedAt).toISOString().replace(/\.\d+Z$/, "Z") : null;
         const files = [{ path: fileFor(t), content: fileBody(t, d) }, { path: "README.md", content: readme() }];

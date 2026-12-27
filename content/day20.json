@@ -1,0 +1,421 @@
+{
+ "id": "d20",
+ "title": "Pipeline project",
+ "intro": "Today everything comes together. A short warm-up on watermarks, audit tables and task graphs, a look at PostgreSQL, and then your portfolio project: an incremental pipeline with tests, written the way teams write it.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: watermarks, audit, PostgreSQL",
+   "cheat": "```\nlab.etl_state  (pipeline, watermark)                            -- how far have we got?\nlab.etl_runs   (run_id, pipeline, started_at, status, rows...)  -- what happened?\n\n1  read the old watermark\n2  fix the new one:  SELECT MAX(updated_at) FROM source         -- before reading, not after\n3  read  WHERE updated_at > @old AND updated_at <= @new\n4  upsert into the target\n5  save @new as the watermark       (4 and 5 in one transaction)\n```\n\n| T-SQL | PostgreSQL |\n|---|---|\n| `TOP (10)` | `LIMIT 10` |\n| `ISNULL(a, b)` | `COALESCE(a, b)` (works in both) |\n| `GETDATE()` | `now()` |\n| `DATEADD(DAY, 7, d)` | `d + INTERVAL '7 days'` |\n| `DATEDIFF(DAY, a, b)` | `b - a` for dates |\n| `CONVERT(DATE, x)` | `x::date` |\n| `a + b` for texts | `a \\|\\| b` |\n| `IDENTITY(1,1)` | `GENERATED ALWAYS AS IDENTITY` |\n| `CROSS APPLY` | `CROSS JOIN LATERAL` |\n| `MERGE` | `INSERT ... ON CONFLICT ... DO UPDATE` |\n| `#temp` | `CREATE TEMP TABLE temp` |\n| `[Order Date]` | `\"Order Date\"` |\n| `SUM(CASE WHEN x THEN 1 ELSE 0 END)` | `COUNT(*) FILTER (WHERE x)` |\n| `ROW_NUMBER() ... = 1` | `SELECT DISTINCT ON (key) ...` |\n\n- PostgreSQL compares texts case-sensitively; use `ILIKE` or `lower()`.\n- Unquoted names become lower case in PostgreSQL.",
+   "tasks": [
+    {
+     "id": "d20-s01",
+     "type": "sql",
+     "title": "Start and finish of a run",
+     "topic": "audit table, OUTPUT parameters",
+     "brief": "Two procedures that log every run.",
+     "minutes": 12,
+     "level": 3,
+     "ticket": "Every pipeline needs a diary. The table `#etl_runs` is ready:\n\n```\n#etl_runs (run_id INT IDENTITY(1,1), pipeline VARCHAR(30), started_at DATETIME2(0), finished_at DATETIME2(0) NULL,\n           status VARCHAR(10), rows_loaded INT NULL, error_text NVARCHAR(400) NULL)\n```\n\nCreate two procedures:\n\n- **`lab.etl_start`** `@pipeline VARCHAR(30), @run_id INT OUTPUT`: if a run of this pipeline still has the status `running`, `THROW 50010, 'already running', 1`. Otherwise insert a row with the status `running` and return its id in `@run_id`\n- **`lab.etl_finish`** `@run_id INT, @rows INT = NULL, @error NVARCHAR(400) = NULL`: set `finished_at`, `rows_loaded`, `error_text`, and the status `failed` if there is an error text, otherwise `success`\n\nSeparate the two procedures with `GO`.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.etl_start\n    @pipeline VARCHAR(30),\n    @run_id INT OUTPUT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;\nGO\nCREATE OR ALTER PROCEDURE lab.etl_finish\n    @run_id INT,\n    @rows INT = NULL,\n    @error NVARCHAR(400) = NULL\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "`SET @run_id = SCOPE_IDENTITY();` right after the INSERT.",
+      "The caller writes `EXEC lab.etl_start 'x', @id OUTPUT;`",
+      "One CASE decides about the status."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.etl_start\n    @pipeline VARCHAR(30),\n    @run_id INT OUTPUT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    IF EXISTS (SELECT 1 FROM #etl_runs WHERE pipeline = @pipeline AND status = 'running')\n        THROW 50010, 'already running', 1;\n\n    INSERT INTO #etl_runs (pipeline, started_at, status)\n    VALUES (@pipeline, SYSDATETIME(), 'running');\n\n    SET @run_id = SCOPE_IDENTITY();\nEND;\nGO\nCREATE OR ALTER PROCEDURE lab.etl_finish\n    @run_id INT,\n    @rows INT = NULL,\n    @error NVARCHAR(400) = NULL\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    UPDATE #etl_runs\n    SET finished_at = SYSDATETIME(),\n        rows_loaded = @rows,\n        error_text = @error,\n        status = CASE WHEN @error IS NULL THEN 'success' ELSE 'failed' END\n    WHERE run_id = @run_id;\nEND;",
+     "explain": "Two overlapping runs of the same load are a classic source of duplicates, hence the guard at the start. `SCOPE_IDENTITY()` returns the last identity value created in this procedure; `@@IDENTITY` could be disturbed by a trigger. If a run dies without a finish, its row stays at `running`, and that is useful as well: monitoring can look for runs that are too old.",
+     "pg": "`INSERT ... RETURNING run_id INTO v_run_id;` in PL/pgSQL.",
+     "check": {
+      "kind": "state",
+      "verify": "DECLARE @a INT, @b INT, @c INT, @e INT = 0;\nEXEC lab.etl_start 'orders', @a OUTPUT;\nEXEC lab.etl_start 'payments', @b OUTPUT;\nBEGIN TRY EXEC lab.etl_start 'orders', @c OUTPUT; END TRY BEGIN CATCH SET @e = ERROR_NUMBER(); END CATCH;\nEXEC lab.etl_finish @a, 250;\nEXEC lab.etl_finish @run_id = @b, @error = N'no connection';\nEXEC lab.etl_start 'orders', @c OUTPUT;\nSELECT pipeline, status, rows_loaded, error_text,\n       CASE WHEN finished_at IS NULL THEN 'open' ELSE 'closed' END AS state,\n       CASE WHEN run_id IN (@a, @b, @c) THEN 'known id' ELSE 'wrong id' END AS id_check, @e AS second_start\nFROM #etl_runs ORDER BY run_id;",
+      "setup": "CREATE TABLE #etl_runs (run_id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, pipeline VARCHAR(30) NOT NULL, started_at DATETIME2(0) NOT NULL, finished_at DATETIME2(0) NULL,\n    status VARCHAR(10) NOT NULL, rows_loaded INT NULL, error_text NVARCHAR(400) NULL);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d20-s02",
+     "type": "sql",
+     "title": "Only what is new",
+     "topic": "watermark, incremental upsert in one transaction",
+     "brief": "One incremental load step with a stored watermark.",
+     "minutes": 14,
+     "level": 3,
+     "drill": true,
+     "ticket": "Three tables are ready: `#state (pipeline, watermark)`, the target `#orders (order_id, customer_id, status, updated_at)` and the source `stg.orders_feed`.\n\nCreate the procedure **`lab.load_orders`** without parameters:\n\n1. read the watermark of the pipeline `orders` from `#state`\n2. set the new watermark to the highest `updated_at` in the source. If it is not newer, stop\n3. take all source rows with `updated_at` above the old and up to the new watermark, only the latest version per order (`updated_at`, then `feed_id`)\n4. update known orders, insert new ones\n5. save the new watermark. Steps 4 and 5 stand in **one transaction**\n\nThe check calls the procedure twice; the second call must change nothing.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.load_orders\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Fix both borders in variables first.",
+      "Collect the latest versions in a temp table.",
+      "One transaction around UPDATE, INSERT and the watermark."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.load_orders\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SET XACT_ABORT ON;\n\n    DECLARE @old DATETIME2(0) = (SELECT watermark FROM #state WHERE pipeline = 'orders');\n    DECLARE @new DATETIME2(0) = (SELECT MAX(updated_at) FROM stg.orders_feed);\n\n    IF @new IS NULL OR @new <= @old RETURN;\n\n    SELECT order_id, customer_id, status, updated_at\n    INTO #changes\n    FROM (SELECT order_id, customer_id, status, updated_at,\n                 ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC, feed_id DESC) AS rn\n          FROM stg.orders_feed\n          WHERE updated_at > @old\n            AND updated_at <= @new) AS x\n    WHERE rn = 1;\n\n    BEGIN TRANSACTION;\n\n    UPDATE t\n    SET t.status = c.status,\n        t.updated_at = c.updated_at\n    FROM #orders AS t\n    JOIN #changes AS c ON c.order_id = t.order_id;\n\n    INSERT INTO #orders (order_id, customer_id, status, updated_at)\n    SELECT c.order_id, c.customer_id, c.status, c.updated_at\n    FROM #changes AS c\n    WHERE NOT EXISTS (SELECT 1 FROM #orders AS t WHERE t.order_id = c.order_id);\n\n    UPDATE #state\n    SET watermark = @new\n    WHERE pipeline = 'orders';\n\n    COMMIT TRANSACTION;\nEND;",
+     "explain": "The upper limit `@new` is fixed **before** reading. Rows that arrive during the load have a later time and are left for the next run; without the limit, they could be read by one statement and missed by another. Data and watermark change together or not at all: if only the watermark survived a crash, the changes would be lost forever.",
+     "pg": "`INSERT INTO orders SELECT DISTINCT ON (order_id) ... ON CONFLICT (order_id) DO UPDATE ...` plus the update of the state table in one transaction.",
+     "check": {
+      "kind": "state",
+      "verify": "EXEC lab.load_orders;\nEXEC lab.load_orders;\nSELECT 'order' AS what, order_id AS id, status AS a, updated_at AS b FROM #orders\nUNION ALL SELECT 'watermark', 0, pipeline, watermark FROM #state\nORDER BY what, id;",
+      "setup": "CREATE TABLE #state (pipeline VARCHAR(20) NOT NULL PRIMARY KEY, watermark DATETIME2(0) NOT NULL);\nINSERT INTO #state (pipeline, watermark) SELECT 'orders', MAX(updated_at) FROM stg.orders_feed WHERE batch_id = 1;\nINSERT INTO #state (pipeline, watermark) VALUES ('payments', '2026-01-01T00:00:00');\nCREATE TABLE #orders (order_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, status VARCHAR(20) NOT NULL, updated_at DATETIME2(0) NOT NULL);\nINSERT INTO #orders (order_id, customer_id, status, updated_at)\nSELECT order_id, customer_id, status, updated_at\nFROM (SELECT order_id, customer_id, status, updated_at, ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY updated_at DESC, feed_id DESC) AS rn\n      FROM stg.orders_feed WHERE batch_id = 1) AS x\nWHERE rn = 1;",
+      "ordered": true,
+      "tx": "auto"
+     }
+    },
+    {
+     "id": "d20-s03",
+     "type": "sql",
+     "title": "Translate from PostgreSQL I",
+     "topic": "dialects: DISTINCT ON, FILTER, casts",
+     "brief": "Write the T-SQL version of a PostgreSQL query.",
+     "minutes": 9,
+     "level": 2,
+     "ticket": "Your new team moves from PostgreSQL to SQL Server. Translate this query; the result must be the same:\n\n```\nSELECT o.order_date::date AS order_day,\n       count(*) AS orders,\n       count(*) FILTER (WHERE o.status = 'delivered') AS delivered,\n       count(DISTINCT o.customer_id) AS customers,\n       string_agg(DISTINCT o.status, ',' ORDER BY o.status) AS statuses\nFROM market.orders o\nWHERE o.order_date >= date_trunc('month', timestamp '2026-06-15')\n  AND o.order_date <  date_trunc('month', timestamp '2026-06-15') + interval '1 week'\nGROUP BY o.order_date::date\nORDER BY order_day;\n```\n\n`STRING_AGG` in T-SQL has no DISTINCT, so this column needs an extra step.",
+     "starter": "-- Your query",
+     "hints": [
+      "`date_trunc('month', ...)` of 15 June is 1 June.",
+      "`count(*) FILTER (WHERE x)` is `SUM(CASE WHEN x THEN 1 ELSE 0 END)`.",
+      "Build the status list from distinct pairs of day and status in a separate CTE."
+     ],
+     "solution": "WITH days AS (\n    SELECT CAST(order_date AS DATE) AS order_day, customer_id, status\n    FROM market.orders\n    WHERE order_date >= '20260601'\n      AND order_date <  DATEADD(WEEK, 1, '20260601')\n),\nstatuses AS (\n    SELECT order_day, STRING_AGG(status, ',') WITHIN GROUP (ORDER BY status) AS statuses\n    FROM (SELECT DISTINCT order_day, status FROM days) AS x\n    GROUP BY order_day\n)\nSELECT d.order_day,\n       COUNT(*) AS orders,\n       SUM(CASE WHEN d.status = 'delivered' THEN 1 ELSE 0 END) AS delivered,\n       COUNT(DISTINCT d.customer_id) AS customers,\n       s.statuses\nFROM days AS d\nJOIN statuses AS s ON s.order_day = d.order_day\nGROUP BY d.order_day, s.statuses\nORDER BY d.order_day;",
+     "explain": "Most of the translation is vocabulary: `::date`, `FILTER`, `date_trunc`, `interval`. The interesting part is the missing DISTINCT in `STRING_AGG`. Many companies in the region use PostgreSQL or Greenplum next to SQL Server, so reading both dialects is a real advantage in an interview.",
+     "pg": "That is the query in the ticket.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d20-s04",
+     "type": "sql",
+     "title": "Translate from PostgreSQL II",
+     "topic": "dialects: generate_series, LATERAL, LIMIT",
+     "brief": "A second translation with a trap.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "The next query of the team, again PostgreSQL:\n\n```\nSELECT g.day::date AS day, x.order_id, x.total_items\nFROM generate_series(date '2026-06-01', date '2026-06-10', interval '1 day') AS g(day)\nLEFT JOIN LATERAL (\n    SELECT o.order_id, sum(i.quantity) AS total_items\n    FROM market.orders o\n    JOIN market.order_items i USING (order_id)\n    WHERE o.order_date::date = g.day::date\n      AND o.status ILIKE 'deliver%'\n    GROUP BY o.order_id\n    ORDER BY total_items DESC, o.order_id\n    LIMIT 2\n) x ON true\nORDER BY day, x.total_items DESC, x.order_id;\n```\n\nIn words: for each of the ten days, the two delivered orders with the most items; days without such orders appear with NULLs. Use `core.calendar` for the days, and compare `order_date` with a range instead of a cast.",
+     "starter": "-- Your query",
+     "hints": [
+      "`generate_series` of days: take the calendar.",
+      "`LEFT JOIN LATERAL ... ON true` has a direct twin in T-SQL.",
+      "`USING (order_id)` must be written as `ON i.order_id = o.order_id`."
+     ],
+     "solution": "SELECT c.date_key AS day, x.order_id, x.total_items\nFROM core.calendar AS c\nOUTER APPLY (\n    SELECT TOP (2) o.order_id, SUM(i.quantity) AS total_items\n    FROM market.orders AS o\n    JOIN market.order_items AS i ON i.order_id = o.order_id\n    WHERE o.order_date >= c.date_key\n      AND o.order_date <  DATEADD(DAY, 1, c.date_key)\n      AND o.status LIKE 'deliver%'\n    GROUP BY o.order_id\n    ORDER BY SUM(i.quantity) DESC, o.order_id\n) AS x\nWHERE c.date_key >= '20260601'\n  AND c.date_key <= '20260610'\nORDER BY c.date_key, x.total_items DESC, x.order_id;",
+     "explain": "`LEFT JOIN LATERAL ... ON true` is `OUTER APPLY`, `LIMIT 2` moves to the front as `TOP (2)`, `USING` does not exist in T-SQL, and `ILIKE` becomes plain `LIKE`, because the usual SQL Server collation ignores case. The range condition can use an index; the cast in the original could not.",
+     "pg": "That is the query in the ticket.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\bAPPLY\\b",
+        "need": true,
+        "msg": "The result is right. Now use the direct counterpart of LATERAL: APPLY."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d20-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "PostgreSQL or SQL Server?",
+     "topic": "dialect differences",
+     "minutes": 5,
+     "ticket": "Six quick questions. Many vacancies ask for PostgreSQL or Greenplum in addition to MS SQL.",
+     "questions": [
+      {
+       "prompt": "PostgreSQL: which keyword goes at the end of a query to get only 10 rows? (one word)",
+       "type": "value",
+       "accept": [
+        "limit",
+        "limit 10"
+       ],
+       "explain": "`LIMIT 10`; the standard form `FETCH FIRST 10 ROWS ONLY` works too."
+      },
+      {
+       "prompt": "`WHERE name = 'aziz'` finds the row `Aziz` ...",
+       "type": "choice",
+       "options": [
+        "in SQL Server with its usual settings, but not in PostgreSQL",
+        "in both",
+        "in PostgreSQL, but not in SQL Server"
+       ],
+       "answer": 0,
+       "explain": "SQL Server decides by collation, and the default ignores case. PostgreSQL compares exactly."
+      },
+      {
+       "prompt": "What does `SELECT 7 / 2` return?",
+       "type": "choice",
+       "options": [
+        "3 in both",
+        "3.5 in both",
+        "3 in SQL Server, 3.5 in PostgreSQL"
+       ],
+       "answer": 0,
+       "explain": "Integer divided by integer stays an integer in both. Write `7 / 2.0`. (MySQL and Oracle would return 3.5.)"
+      },
+      {
+       "prompt": "How does PostgreSQL write an upsert?",
+       "type": "choice",
+       "options": [
+        "INSERT ... ON CONFLICT (id) DO UPDATE SET ...",
+        "UPSERT INTO ...",
+        "INSERT OR UPDATE ..."
+       ],
+       "answer": 0,
+       "explain": "The values of the refused row are available as `EXCLUDED.column`. `MERGE` exists since version 15."
+      },
+      {
+       "prompt": "PostgreSQL returns the first row per customer with:",
+       "type": "choice",
+       "options": [
+        "SELECT DISTINCT ON (customer_id) ... ORDER BY customer_id, order_date DESC",
+        "SELECT FIRST(customer_id) ...",
+        "SELECT TOP 1 PER customer_id ..."
+       ],
+       "answer": 0,
+       "explain": "Short and practical, but only in PostgreSQL. `ROW_NUMBER` works everywhere."
+      },
+      {
+       "prompt": "Greenplum is based on PostgreSQL. What is special about it?",
+       "type": "choice",
+       "options": [
+        "The rows of a table are distributed over many servers by a distribution key",
+        "It stores data only in memory",
+        "It has no SQL"
+       ],
+       "answer": 0,
+       "explain": "MPP: massively parallel processing. The distribution key should spread the rows evenly and match the frequent joins, otherwise rows travel between the servers (*motion*)."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: thinking in graphs",
+   "cheat": "**A pipeline is a graph.** Tasks are the nodes, \"must run before\" are the arrows, and there must be no circles: a DAG, a *directed acyclic graph*. Airflow, Dagster and dbt all work this way.\n\n```\nfrom graphlib import TopologicalSorter\norder = list(TopologicalSorter({\"facts\": {\"dim_product\", \"dim_date\"}, \"report\": {\"facts\"}}).static_order())\n```\n\nA project folder that makes a good impression:\n\n```\norders-pipeline/\n    README.md                what it does, a picture, how to start it\n    requirements.txt\n    pipeline/\n        config.py            settings from the environment\n        extract.py  transform.py  load.py\n        main.py              command line: python -m pipeline.main --since 2026-06-01\n    tests/\n        test_transform.py\n    sql/\n        01_tables.sql\n```\n\n- `transform.py` contains only pure functions. That is where the tests are.\n- Command line options with `argparse`; `--dry-run` shows what would happen.\n- Exit code 0 for success, anything else for failure: that is how schedulers notice problems.",
+   "tasks": [
+    {
+     "id": "d20-p01",
+     "type": "python",
+     "title": "In which order?",
+     "topic": "topological sort",
+     "brief": "Order the tasks of a pipeline by their dependencies.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `run_order(tasks)`. `tasks` is a dict from task name to a list of tasks that must run **before** it:\n\n```\n{\"report\": [\"facts\"], \"facts\": [\"dim_product\", \"dim_date\"], \"dim_date\": [], \"dim_product\": [\"raw\"], \"raw\": []}\n```\n\n- return a list with every task after all of its dependencies. When several tasks are ready, take the alphabetically first\n- a dependency that is not defined raises `KeyError`\n- a circle raises `ValueError`\n\nWrite the algorithm yourself, without `graphlib`.",
+     "starter": "def run_order(tasks):\n    pass",
+     "hints": [
+      "Keep for each task the set of dependencies that are still open.",
+      "Take the smallest task without open dependencies, remove it from all other sets, repeat.",
+      "Nothing is ready, but tasks are left: a circle."
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "t = {'report': ['facts'], 'facts': ['dim_product', 'dim_date'], 'dim_date': [], 'dim_product': ['raw'], 'raw': []}\nexpect(run_order(t), ['dim_date', 'raw', 'dim_product', 'facts', 'report'], 'run_order(tasks)')"
+      },
+      {
+       "name": "independent tasks",
+       "code": "expect(run_order({'c': [], 'a': [], 'b': []}), ['a', 'b', 'c'], 'run_order(tasks)')"
+      },
+      {
+       "name": "a newly ready task can jump ahead",
+       "code": "expect(run_order({'a': ['z'], 'z': [], 'y': []}), ['y', 'z', 'a'], 'run_order(tasks)')\nexpect(run_order({'b': ['a'], 'a': [], 'c': []}), ['a', 'b', 'c'], 'run_order(tasks)')"
+      },
+      {
+       "name": "circle",
+       "code": "expect_raises(ValueError, lambda: run_order({'a': ['b'], 'b': ['a'], 'c': []}))\nexpect_raises(ValueError, lambda: run_order({'a': ['a']}))"
+      },
+      {
+       "name": "unknown dependency",
+       "code": "expect_raises(KeyError, lambda: run_order({'a': ['ghost']}))"
+      },
+      {
+       "name": "a duplicate in the list, empty input",
+       "code": "expect((run_order({'a': [], 'b': ['a', 'a']}), run_order({})), (['a', 'b'], []), 'results')"
+      }
+     ],
+     "solution": "import heapq\n\n\ndef run_order(tasks):\n    waiting = {name: set(needs) for name, needs in tasks.items()}\n    followers = {name: [] for name in tasks}\n    for name, needs in waiting.items():\n        for need in needs:\n            followers[need].append(name)          # KeyError if the dependency is unknown\n    ready = [name for name, needs in waiting.items() if not needs]\n    heapq.heapify(ready)\n    order = []\n    while ready:\n        name = heapq.heappop(ready)\n        order.append(name)\n        for follower in followers[name]:\n            waiting[follower].discard(name)\n            if not waiting[follower]:\n                heapq.heappush(ready, follower)\n    if len(order) < len(tasks):\n        stuck = sorted(name for name, needs in waiting.items() if needs)\n        raise ValueError(\"circular dependency among: \" + \", \".join(stuck))\n    return order",
+     "explain": "Kahn's algorithm: start with everything that needs nothing, run it, cross it off everywhere, repeat. If something is left at the end, there is a circle. A heap always delivers the alphabetically first ready task. Airflow does this for your DAG at every run, only in parallel."
+    },
+    {
+     "id": "d20-p02",
+     "type": "python",
+     "title": "One failure, many skips",
+     "topic": "running a DAG, error isolation",
+     "brief": "Run tasks and skip everything behind a failure.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `run_dag(tasks, depends, retries=0)`:\n\n- `tasks`: dict from name to a function without parameters, already in a valid order\n- `depends`: dict from name to a list of its dependencies (missing names have none)\n- run each task; if it raises an exception, try again up to `retries` times\n- if it still fails, its state is `failed`; all tasks that depend on it **directly or indirectly** are `skipped`; independent tasks go on\n- return a dict `{name: {\"state\": \"success\" | \"failed\" | \"skipped\", \"attempts\": n, \"error\": text or None}}` in the order of `tasks`\n\nThe error text is `ValueError: bad row`. A skipped task has 0 attempts and the error `upstream failed: <names of the failed or skipped direct dependencies, separated by ', '>`.",
+     "starter": "def run_dag(tasks, depends, retries=0):\n    pass",
+     "hints": [
+      "Look at the state of the **direct** dependencies only. Skipped ones count as broken, too.",
+      "A helper for one task with its retries keeps the main loop small."
+     ],
+     "tests": [
+      {
+       "name": "everything works",
+       "code": "log = []\nr = run_dag({'a': lambda: log.append('a'), 'b': lambda: log.append('b')}, {'b': ['a']})\nexpect((r, log), ({'a': {'state': 'success', 'attempts': 1, 'error': None}, 'b': {'state': 'success', 'attempts': 1, 'error': None}}, ['a', 'b']), '(result, order)')"
+      },
+      {
+       "name": "failure and skips",
+       "code": "def bad(): raise ValueError('bad row')\nlog = []\nr = run_dag({'a': bad, 'b': lambda: log.append('b'), 'c': lambda: log.append('c'), 'd': lambda: log.append('d')}, {'b': ['a'], 'c': ['b'], 'd': []})\nexpect({k: (v['state'], v['attempts'], v['error']) for k, v in r.items()}, {'a': ('failed', 1, 'ValueError: bad row'), 'b': ('skipped', 0, 'upstream failed: a'), 'c': ('skipped', 0, 'upstream failed: b'), 'd': ('success', 1, None)}, 'result')\nexpect(log, ['d'], 'tasks that ran')"
+      },
+      {
+       "name": "retries",
+       "code": "n = []\ndef flaky():\n    n.append(1)\n    if len(n) < 3: raise IOError('x')\nr = run_dag({'a': flaky}, {}, retries=2)\nexpect(r['a'], {'state': 'success', 'attempts': 3, 'error': None}, \"result of 'a'\")"
+      },
+      {
+       "name": "retries used up",
+       "code": "def bad(): raise KeyError('k')\nexpect(run_dag({'a': bad}, {}, retries=1)['a'], {'state': 'failed', 'attempts': 2, 'error': \"KeyError: 'k'\"}, \"result of 'a'\")"
+      },
+      {
+       "name": "several failed dependencies",
+       "code": "def bad(): raise ValueError('x')\nr = run_dag({'a': bad, 'b': bad, 'c': lambda: 1, 'd': lambda: 1}, {'d': ['a', 'c', 'b']})\nexpect(r['d']['error'], 'upstream failed: a, b', \"error of 'd'\")"
+      }
+     ],
+     "solution": "def run_task(func, retries):\n    for attempt in range(1, retries + 2):\n        try:\n            func()\n        except Exception as error:\n            message = f\"{type(error).__name__}: {error}\"\n        else:\n            return {\"state\": \"success\", \"attempts\": attempt, \"error\": None}\n    return {\"state\": \"failed\", \"attempts\": retries + 1, \"error\": message}\n\n\ndef run_dag(tasks, depends, retries=0):\n    results = {}\n    for name, func in tasks.items():\n        broken = [need for need in depends.get(name, []) if results[need][\"state\"] != \"success\"]\n        if broken:\n            results[name] = {\"state\": \"skipped\", \"attempts\": 0, \"error\": \"upstream failed: \" + \", \".join(broken)}\n        else:\n            results[name] = run_task(func, retries)\n    return results",
+     "explain": "A skipped task counts as \"not successful\" for the tasks behind it, so the skipping spreads through the graph by itself. After the repair you start again only what failed or was skipped; Airflow calls that *clear*. Building a report on half-loaded data would be worse than no report."
+    },
+    {
+     "id": "d20-p03",
+     "type": "python",
+     "title": "Which days are missing?",
+     "topic": "backfill planning, grouping consecutive days",
+     "brief": "Plan a backfill in sensible pieces.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "After an outage, some days are missing in the warehouse. Write `plan_backfill(first, last, loaded, max_days)`:\n\n- `first`, `last`: ISO texts, both included; `loaded`: a collection of ISO texts that are already there\n- return a list of tuples `(from, to)` (ISO texts, both included) that covers all missing days, in order\n- consecutive missing days belong together, but no piece is longer than `max_days`\n- days outside the period are ignored",
+     "starter": "from datetime import date, timedelta\n\n\ndef plan_backfill(first, last, loaded, max_days):\n    pass",
+     "hints": [
+      "Go through the days one by one and collect the missing ones.",
+      "Extend the last piece if the day follows directly and the piece is not full; otherwise start a new one."
+     ],
+     "tests": [
+      {
+       "name": "two gaps",
+       "code": "expect(plan_backfill('2026-06-01', '2026-06-08', {'2026-06-03', '2026-06-04', '2026-06-08'}, 10), [('2026-06-01', '2026-06-02'), ('2026-06-05', '2026-06-07')], 'plan')"
+      },
+      {
+       "name": "long gaps are cut",
+       "code": "expect(plan_backfill('2026-06-01', '2026-06-07', [], 3), [('2026-06-01', '2026-06-03'), ('2026-06-04', '2026-06-06'), ('2026-06-07', '2026-06-07')], 'plan')"
+      },
+      {
+       "name": "nothing missing",
+       "code": "expect(plan_backfill('2026-06-01', '2026-06-02', ['2026-06-02', '2026-06-01', '2025-01-01'], 5), [], 'plan')"
+      },
+      {
+       "name": "over a month end",
+       "code": "expect(plan_backfill('2026-02-27', '2026-03-02', [], 31), [('2026-02-27', '2026-03-02')], 'plan')"
+      },
+      {
+       "name": "single days",
+       "code": "expect(plan_backfill('2026-06-01', '2026-06-05', ['2026-06-02', '2026-06-04'], 5), [('2026-06-01', '2026-06-01'), ('2026-06-03', '2026-06-03'), ('2026-06-05', '2026-06-05')], 'plan')"
+      }
+     ],
+     "solution": "from datetime import date, timedelta\n\n\ndef plan_backfill(first, last, loaded, max_days):\n    loaded = set(loaded)\n    day, end = date.fromisoformat(first), date.fromisoformat(last)\n    pieces = []\n    while day <= end:\n        if day.isoformat() not in loaded:\n            previous = day - timedelta(days=1)\n            if pieces and pieces[-1][-1] == previous and len(pieces[-1]) < max_days:\n                pieces[-1].append(day)\n            else:\n                pieces.append([day])\n        day += timedelta(days=1)\n    return [(piece[0].isoformat(), piece[-1].isoformat()) for piece in pieces]",
+     "explain": "Gaps and islands once more, this time to plan work. Limited pieces keep each transaction small, and if one fails, only this one is repeated. A pipeline that takes its period as a parameter (`--from`, `--to`) can load yesterday and the last year with the same code."
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d20-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is Airflow, and what does it do for you?",
+       "a": "A scheduler and orchestrator for pipelines. I describe the tasks and their dependencies in Python as a DAG; Airflow starts them at the right time and in the right order, runs independent tasks in parallel, retries failures, skips what depends on a failed task, and shows everything in a web interface.\n\nIt does not process the data itself. The work happens in SQL, Python or Spark; Airflow is the conductor, not the orchestra.",
+       "topic": "pipelines"
+      },
+      {
+       "q": "How does an incremental load with a watermark work, and what can go wrong?",
+       "a": "I store the highest change time I have loaded, fix the new upper limit, read everything in between, upsert it, and save the new limit in the same transaction.\n\nRisks: rows that commit late with an older time (I read a small overlap), a column that does not change with every update, deleted rows that never appear, clocks that differ between servers. That is why I add a periodic full comparison.",
+       "topic": "pipelines"
+      },
+      {
+       "q": "What is the difference between ETL and ELT?",
+       "a": "In ETL the data is transformed **before** it reaches the warehouse, on a separate server or in a tool. In ELT it is loaded raw first and transformed inside the warehouse with SQL, often with dbt.\n\nELT became popular because modern warehouses are powerful and storage is cheap; the raw data stays available, so I can repeat a transformation without asking the source again. ETL still makes sense when sensitive data must not be stored raw.",
+       "topic": "etl"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "project",
+   "title": "Portfolio project in VS Code",
+   "intro": "Plan 90 minutes for the core. If you need more time, continue tomorrow; this one is worth it.",
+   "tasks": [
+    {
+     "id": "d20-x01",
+     "type": "project",
+     "lang": "python",
+     "title": "Project: an incremental warehouse pipeline",
+     "topic": "incremental load, watermark, audit, tests, project structure",
+     "brief": "Loads only new changes into a small warehouse, with audit, checks and tests.",
+     "minutes": 90,
+     "ticket": "Your third project is the one you show in interviews: an **incremental pipeline** from the staging table `stg.orders_feed` (407 change records in 3 batches) into a small warehouse.\n\nCreate these tables from your code if they do not exist:\n\n```\nlab.dw_orders       (order_id PK, customer_id, order_date, status, delivery_region_id, updated_at)    -- current state\nlab.dw_status_daily (order_day DATE, status, orders, PK (order_day, status))                           -- summary\nlab.dw_state        (pipeline PK, watermark)                                                            -- how far\nlab.dw_runs         (run_id IDENTITY, pipeline, batch_id, rows_read, rows_inserted, rows_updated, finished_at)\n```\n\n**Rules**\n\n- process the batches 1, 2, 3 in order; a batch that is already in `lab.dw_runs` is not loaded again\n- within a batch, only the latest version of an order counts (`updated_at`, then `feed_id`)\n- new orders are inserted; known orders are updated only if the incoming `updated_at` is **newer**\n- after each batch, `lab.dw_status_daily` is rebuilt from `lab.dw_orders`: number of orders per order day and status\n- `lab.dw_state` has one row for the pipeline `orders` with the highest `updated_at` loaded so far\n- each batch is **one transaction** with everything that belongs to it, including the row in `lab.dw_runs`\n\n**Quality, as in a real team**\n\n- split the code into functions or modules as shown on the cheat card; the decisions (latest version, new or newer) are **pure functions**\n- at least four **pytest** tests for these pure functions\n- an option `--dry-run` that only shows the pending batches\n- a `README.md`: purpose, a small picture of the flow, how to start it, what happens at a second start\n\nThen publish the folder as its own repository on GitHub.\n\nAn optional extension: the Central Bank of Uzbekistan offers its exchange rates as JSON on cbu.uz. Add a second source that loads the rates of the day.",
+     "files": {},
+     "hints": [
+      "Write `latest_versions(rows)` and `split_changes(rows, existing)` first, with their tests. No database needed.",
+      "Then the function that loads one batch inside a transaction.",
+      "`SELECT DISTINCT batch_id ... WHERE batch_id NOT IN (SELECT batch_id FROM lab.dw_runs ...)` gives the pending batches.",
+      "To start over while you develop: `DROP TABLE lab.dw_orders, lab.dw_status_daily, lab.dw_state, lab.dw_runs;`"
+     ],
+     "solution": "import argparse\nimport sys\nfrom datetime import datetime\n\nimport pyodbc\n\nSERVER = r\"localhost\\SQLEXPRESS\"\nCONNECTION = (\n    \"DRIVER={ODBC Driver 18 for SQL Server};\"\n    f\"SERVER={SERVER};DATABASE=DEForge;Trusted_Connection=yes;TrustServerCertificate=yes\"\n)\nPIPELINE = \"orders\"\n\nTABLES = [\n    '''IF OBJECT_ID('lab.dw_state') IS NULL\n       CREATE TABLE lab.dw_state (pipeline VARCHAR(30) NOT NULL PRIMARY KEY, watermark DATETIME2(0) NOT NULL);''',\n    '''IF OBJECT_ID('lab.dw_runs') IS NULL\n       CREATE TABLE lab.dw_runs (run_id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, pipeline VARCHAR(30) NOT NULL, batch_id INT NOT NULL,\n           rows_read INT NOT NULL, rows_inserted INT NOT NULL, rows_updated INT NOT NULL, finished_at DATETIME2(0) NOT NULL);''',\n    '''IF OBJECT_ID('lab.dw_orders') IS NULL\n       CREATE TABLE lab.dw_orders (order_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, order_date DATETIME2(0) NOT NULL,\n           status VARCHAR(20) NOT NULL, delivery_region_id INT NOT NULL, updated_at DATETIME2(0) NOT NULL);''',\n    '''IF OBJECT_ID('lab.dw_status_daily') IS NULL\n       CREATE TABLE lab.dw_status_daily (order_day DATE NOT NULL, status VARCHAR(20) NOT NULL, orders INT NOT NULL,\n           CONSTRAINT pk_dw_status_daily PRIMARY KEY (order_day, status));''',\n]\n\n\ndef latest_versions(rows):\n    '''rows: (feed_id, order_id, customer_id, order_date, status, region_id, updated_at) -> newest row per order'''\n    best = {}\n    for row in rows:\n        known = best.get(row[1])\n        if known is None or (row[6], row[0]) > (known[6], known[0]):\n            best[row[1]] = row\n    return [best[order_id] for order_id in sorted(best)]\n\n\ndef split_changes(rows, existing):\n    '''existing: {order_id: updated_at} -> (new rows, newer rows)'''\n    new = [row for row in rows if row[1] not in existing]\n    newer = [row for row in rows if row[1] in existing and row[6] > existing[row[1]]]\n    return new, newer\n\n\ndef read_batch(cur, batch_id):\n    cur.execute(\n        \"SELECT feed_id, order_id, customer_id, order_date, status, delivery_region_id, updated_at \"\n        \"FROM stg.orders_feed WHERE batch_id = ?\", batch_id)\n    return [tuple(row) for row in cur.fetchall()]\n\n\ndef load_batch(conn, batch_id):\n    cur = conn.cursor()\n    rows = read_batch(cur, batch_id)\n    latest = latest_versions(rows)\n    existing = {row[0]: row[1] for row in cur.execute(\"SELECT order_id, updated_at FROM lab.dw_orders\").fetchall()}\n    new, newer = split_changes(latest, existing)\n    try:\n        if new:\n            cur.executemany(\n                \"INSERT INTO lab.dw_orders (order_id, customer_id, order_date, status, delivery_region_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)\",\n                [row[1:] for row in new])\n        if newer:\n            cur.executemany(\n                \"UPDATE lab.dw_orders SET customer_id = ?, order_date = ?, status = ?, delivery_region_id = ?, updated_at = ? WHERE order_id = ?\",\n                [(row[2], row[3], row[4], row[5], row[6], row[1]) for row in newer])\n        cur.execute(\"DELETE FROM lab.dw_status_daily\")\n        cur.execute(\n            \"INSERT INTO lab.dw_status_daily (order_day, status, orders) \"\n            \"SELECT CAST(order_date AS DATE), status, COUNT(*) FROM lab.dw_orders GROUP BY CAST(order_date AS DATE), status\")\n        watermark = max(row[6] for row in latest)\n        cur.execute(\"DELETE FROM lab.dw_state WHERE pipeline = ?\", PIPELINE)\n        cur.execute(\"INSERT INTO lab.dw_state (pipeline, watermark) VALUES (?, ?)\", PIPELINE, watermark)\n        cur.execute(\n            \"INSERT INTO lab.dw_runs (pipeline, batch_id, rows_read, rows_inserted, rows_updated, finished_at) VALUES (?, ?, ?, ?, ?, ?)\",\n            PIPELINE, batch_id, len(rows), len(new), len(newer), datetime.now().replace(microsecond=0))\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    print(f\"batch {batch_id}: read {len(rows)}, inserted {len(new)}, updated {len(newer)}\")\n\n\ndef pending_batches(cur):\n    cur.execute(\n        \"SELECT DISTINCT batch_id FROM stg.orders_feed \"\n        \"WHERE batch_id NOT IN (SELECT batch_id FROM lab.dw_runs WHERE pipeline = ?) ORDER BY batch_id\", PIPELINE)\n    return [row[0] for row in cur.fetchall()]\n\n\ndef main():\n    parser = argparse.ArgumentParser(description=\"Incremental load of the order feed\")\n    parser.add_argument(\"--dry-run\", action=\"store_true\", help=\"show the pending batches and stop\")\n    args = parser.parse_args()\n    conn = pyodbc.connect(CONNECTION)\n    try:\n        cur = conn.cursor()\n        for statement in TABLES:\n            cur.execute(statement)\n        conn.commit()\n        batches = pending_batches(cur)\n        if args.dry_run:\n            print(\"pending batches:\", batches)\n            return 0\n        for batch_id in batches:\n            load_batch(conn, batch_id)\n        if not batches:\n            print(\"nothing to do\")\n        return 0\n    finally:\n        conn.close()\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())",
+     "explain": "What you can say about this project in an interview: \"It is incremental and idempotent. Every batch is one transaction, the run table makes a restart safe, and an older version never overwrites a newer one. The decisions are pure functions with tests; the database code is thin.\" Questions you should be ready for: What if the feed had 100 million rows? (Compare in the database, `MERGE` from a staging table.) What if deletes arrive? What if two instances start at the same time?",
+     "check": {
+      "kind": "expect",
+      "verify": "SELECT 'orders' AS metric, COUNT(*) AS n, SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS a, SUM(delivery_region_id) AS b FROM lab.dw_orders\nUNION ALL\nSELECT 'runs', COUNT(*), SUM(rows_read), SUM(rows_inserted) * 1000 + SUM(rows_updated) FROM lab.dw_runs WHERE pipeline = 'orders'\nUNION ALL\nSELECT 'state', COUNT(*), DATEPART(DAY, MAX(watermark)), DATEPART(MONTH, MAX(watermark)) FROM lab.dw_state WHERE pipeline = 'orders'\nUNION ALL\nSELECT 'summary', COUNT(*), SUM(orders), MAX(orders) FROM lab.dw_status_daily\nORDER BY metric;",
+      "expected": {
+       "columns": [
+        "metric",
+        "n",
+        "a",
+        "b"
+       ],
+       "rows": [
+        [
+         "orders",
+         268,
+         44,
+         1349
+        ],
+        [
+         "runs",
+         3,
+         407,
+         268114
+        ],
+        [
+         "state",
+         1,
+         3,
+         7
+        ],
+        [
+         "summary",
+         30,
+         268,
+         60
+        ]
+       ]
+      },
+      "ordered": true
+     }
+    }
+   ]
+  }
+ ]
+}

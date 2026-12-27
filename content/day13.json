@@ -1,0 +1,573 @@
+{
+ "id": "d13",
+ "title": "Transactions and interview classics",
+ "intro": "The day before the junior final. You learn to change data safely when many people work at once, and you go through the questions that come up in almost every interview.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: transactions and classics",
+   "cheat": "```\nSET XACT_ABORT ON;                      -- any run-time error cancels the whole transaction\nBEGIN TRY\n    BEGIN TRANSACTION;\n    UPDATE ...;\n    INSERT ...;\n    COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n    THROW;\nEND CATCH;\n```\n\n- **A**tomic: all or nothing. **C**onsistent: rules and constraints hold. **I**solated: others do not see half-finished work. **D**urable: after COMMIT it survives a crash.\n- `@@TRANCOUNT` shows how many transactions are open. A nested `BEGIN TRANSACTION` only raises the counter; a single `ROLLBACK` undoes everything.\n- Keep transactions short: no user input, no file downloads, no long calculations between BEGIN and COMMIT.\n\n| isolation level | dirty read | non-repeatable read | phantom |\n|---|---|---|---|\n| READ UNCOMMITTED | possible | possible | possible |\n| READ COMMITTED (default) | no | possible | possible |\n| REPEATABLE READ | no | no | possible |\n| SERIALIZABLE | no | no | no |\n\n**Classics to know by heart:** second highest value, duplicates, latest row per group, running total, consecutive days, employees above their manager, customers without orders, top N per group.",
+   "tasks": [
+    {
+     "id": "d13-s01",
+     "type": "sql",
+     "title": "Money may not get lost",
+     "topic": "transactions, TRY ... CATCH, ROLLBACK",
+     "brief": "A transfer procedure that is all or nothing.",
+     "minutes": 13,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#wallets (wallet_id, balance)` has a CHECK constraint: the balance cannot fall below 0. `#moves (move_id, from_wallet, to_wallet, amount)` is the journal.\n\nCreate the procedure **`lab.transfer`** with `@from INT`, `@to INT`, `@amount DECIMAL(14,2)`. In **one transaction** it takes the amount from one wallet, adds it to the other and writes a row into `#moves`.\n\n- if any step fails, everything is undone and the error is passed on\n- an unknown target wallet does not cause an error by itself: the UPDATE simply hits 0 rows. Detect this and `THROW 50002, 'unknown target wallet', 1`\n\nThe check runs a good transfer, one that would make the balance negative, and one to an unknown wallet.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.transfer\n    @from INT,\n    @to INT,\n    @amount DECIMAL(14,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "The frame from the cheat card fits exactly.",
+      "`@@ROWCOUNT` right after the second UPDATE tells whether the target exists.",
+      "In CATCH: roll back if `@@TRANCOUNT > 0`, then `THROW;`"
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.transfer\n    @from INT,\n    @to INT,\n    @amount DECIMAL(14,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    BEGIN TRY\n        BEGIN TRANSACTION;\n\n        UPDATE #wallets SET balance = balance - @amount WHERE wallet_id = @from;\n        UPDATE #wallets SET balance = balance + @amount WHERE wallet_id = @to;\n\n        IF @@ROWCOUNT = 0\n            THROW 50002, 'unknown target wallet', 1;\n\n        INSERT INTO #moves (from_wallet, to_wallet, amount)\n        VALUES (@from, @to, @amount);\n\n        COMMIT TRANSACTION;\n    END TRY\n    BEGIN CATCH\n        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n        THROW;\n    END CATCH;\nEND;",
+     "explain": "This is the textbook example, and it still catches people: without the `@@ROWCOUNT` test, 100,000 would leave wallet 1 and arrive nowhere, with a friendly COMMIT. `THROW` inside TRY jumps into CATCH like any other error, so there is one single place for the rollback.",
+     "pg": "In PostgreSQL an error inside a transaction makes all further statements fail until ROLLBACK, so half-finished work cannot be committed by accident.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY EXEC lab.transfer 1, 2, 100000; INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.transfer 2, 3, 999999; INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.transfer 1, 77, 5000; INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, ERROR_NUMBER()); END CATCH;\nSELECT 'error of call ' + CAST(step AS VARCHAR(5)) AS what, CAST(error_no AS DECIMAL(14,2)) AS result FROM #log\nUNION ALL\nSELECT 'balance of wallet ' + CAST(wallet_id AS VARCHAR(5)), balance FROM #wallets\nUNION ALL\nSELECT 'rows in the journal', COUNT(*) FROM #moves\nUNION ALL\nSELECT 'open transactions', @@TRANCOUNT\nORDER BY what;",
+      "setup": "CREATE TABLE #wallets (wallet_id INT NOT NULL PRIMARY KEY, balance DECIMAL(14,2) NOT NULL, CONSTRAINT ck_wallets_balance CHECK (balance >= 0));\nINSERT INTO #wallets (wallet_id, balance) VALUES (1, 500000), (2, 20000), (3, 0);\nCREATE TABLE #moves (move_id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, from_wallet INT NOT NULL, to_wallet INT NOT NULL, amount DECIMAL(14,2) NOT NULL);",
+      "ordered": true,
+      "tx": "auto"
+     }
+    },
+    {
+     "id": "d13-s02",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The transaction that stayed open",
+     "topic": "missing ROLLBACK, @@TRANCOUNT",
+     "brief": "Fix a script that leaves a transaction open after an error.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "The script in the editor books two rows into `#journal (id INT PRIMARY KEY, amount)`. The second INSERT violates the primary key. Afterwards the first row is still there, the transaction is **still open**, and other sessions would wait for its locks.\n\nFix the script: on an error everything is undone, and the message `booking failed` is written to `#errors (note VARCHAR(50))` **after** the rollback. The script itself ends without an error.",
+     "starter": "BEGIN TRY\n    BEGIN TRANSACTION;\n\n    INSERT INTO #journal (id, amount) VALUES (10, 100);\n    INSERT INTO #journal (id, amount) VALUES (1, 200);\n\n    COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n    INSERT INTO #errors (note) VALUES ('booking failed');\nEND CATCH;",
+     "hints": [
+      "What is the value of `@@TRANCOUNT` when CATCH begins?",
+      "Roll back first, then write the log."
+     ],
+     "solution": "BEGIN TRY\n    BEGIN TRANSACTION;\n\n    INSERT INTO #journal (id, amount) VALUES (10, 100);\n    INSERT INTO #journal (id, amount) VALUES (1, 200);\n\n    COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n\n    INSERT INTO #errors (note) VALUES ('booking failed');\nEND CATCH;",
+     "explain": "When the second INSERT fails, control jumps to CATCH, and the COMMIT is never reached. Nobody ended the transaction. The order in CATCH matters as well: a log entry written **before** the ROLLBACK would be undone together with everything else.",
+     "pg": "PL/pgSQL blocks with EXCEPTION roll back to the start of the block automatically.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT 'journal rows' AS what, COUNT(*) AS n FROM #journal\nUNION ALL SELECT 'error notes', COUNT(*) FROM #errors\nUNION ALL SELECT 'open transactions', @@TRANCOUNT\nORDER BY what;",
+      "setup": "CREATE TABLE #journal (id INT NOT NULL PRIMARY KEY, amount INT NOT NULL);\nINSERT INTO #journal (id, amount) VALUES (1, 50);\nCREATE TABLE #errors (note VARCHAR(50) NOT NULL);",
+      "ordered": true,
+      "tx": "auto"
+     }
+    },
+    {
+     "id": "d13-l01",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: two windows, one row",
+     "topic": "blocking, isolation levels, NOLOCK",
+     "minutes": 14,
+     "ticket": "This lab needs **two query windows** in SSMS, both connected to `DEForge`. Place them side by side: A and B.\n\n**1. Prepare** (window A):\n\n```\nDROP TABLE IF EXISTS lab.stock;\nCREATE TABLE lab.stock (product_id INT NOT NULL PRIMARY KEY, qty INT NOT NULL);\nINSERT INTO lab.stock (product_id, qty) VALUES (1, 10), (2, 20);\n```\n\n**2. Window A** opens a transaction and does **not** finish it:\n\n```\nBEGIN TRANSACTION;\nUPDATE lab.stock SET qty = 5 WHERE product_id = 1;\n```\n\n**3. Window B**, one after the other:\n\n```\nSELECT qty FROM lab.stock WHERE product_id = 2;                 -- Q1\nSELECT qty FROM lab.stock WHERE product_id = 1;                 -- Q2: watch the status bar, do not cancel it\n```\n\n**4. Window A:** `ROLLBACK;` Now look at window B again.\n\n**5. Repeat step 2** in window A, then run this in B:\n\n```\nSELECT qty FROM lab.stock WITH (NOLOCK) WHERE product_id = 1;   -- Q3\n```\n\n**6. Window A:** `ROLLBACK;` and at the end `DROP TABLE lab.stock;`",
+     "questions": [
+      {
+       "prompt": "Q1 asks for product 2 while A holds product 1. What happens?",
+       "type": "choice",
+       "options": [
+        "It returns 20 at once",
+        "It waits for A",
+        "It fails with an error"
+       ],
+       "answer": 0,
+       "explain": "A locked only the row that it changed. The primary key lets B go straight to the other row."
+      },
+      {
+       "prompt": "What does Q2 do before A finishes?",
+       "type": "choice",
+       "options": [
+        "It waits",
+        "It returns 10, the old value",
+        "It returns 5, the new value"
+       ],
+       "answer": 0,
+       "explain": "With the default READ COMMITTED in SQL Server, readers wait for writers. With the option READ_COMMITTED_SNAPSHOT, or in PostgreSQL and Oracle, Q2 would return the old value 10 at once."
+      },
+      {
+       "prompt": "What does Q2 return after A's ROLLBACK?",
+       "type": "value",
+       "accept": [
+        "10"
+       ],
+       "explain": "The change was undone, the lock is gone, and B reads the original value."
+      },
+      {
+       "prompt": "What does Q3 with `NOLOCK` return, while A is still open?",
+       "type": "value",
+       "accept": [
+        "5"
+       ],
+       "explain": "A **dirty read**: B sees a value that was never committed and will never exist officially. In a bank, that is a number nobody can explain."
+      },
+      {
+       "prompt": "A colleague adds `NOLOCK` to every query \"to make it faster\". What do you answer?",
+       "type": "choice",
+       "options": [
+        "It can return wrong, missing or doubled rows; the real cure is short transactions, good indexes or snapshot isolation",
+        "Good idea, it only skips unnecessary checks",
+        "It has no effect in SELECT statements"
+       ],
+       "answer": 0,
+       "explain": "NOLOCK means READ UNCOMMITTED. It is acceptable for a rough look at a busy log table, never for money or reports."
+      }
+     ]
+    },
+    {
+     "id": "d13-s03",
+     "type": "sql",
+     "title": "Second highest, two ways",
+     "topic": "classic: second highest value",
+     "brief": "The interview question everybody gets.",
+     "minutes": 6,
+     "level": 2,
+     "drill": true,
+     "ticket": "Return the **second highest distinct salary** among **current** employees of the whole company:\n\n- one row, one column: `second_salary`\n- if there were no second salary, the result should be NULL and not an empty result\n\nA subquery with `MAX` does this elegantly.",
+     "starter": "-- Your query",
+     "hints": [
+      "What is the maximum of all salaries below the maximum?",
+      "An aggregate returns one row even if nothing matches."
+     ],
+     "solution": "SELECT MAX(salary) AS second_salary\nFROM hr.employees\nWHERE termination_date IS NULL\n  AND salary < (SELECT MAX(salary)\n                FROM hr.employees\n                WHERE termination_date IS NULL);",
+     "explain": "The largest value that is smaller than the maximum. An aggregate without GROUP BY always returns exactly one row, NULL included. `DENSE_RANK() = 2` is the answer when the follow-up comes: \"and now the tenth?\" Mention both.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d13-s04",
+     "type": "sql",
+     "title": "Always at least three",
+     "topic": "classic: three in a row",
+     "brief": "Find days with rising revenue three times in a row.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "A favourite of banks and fintechs. Look at the daily totals of **successful** payments in **2026** (days without payments do not count; use the days that exist).\n\nReturn every day that is at least the **third day in a row with rising** revenue: the total is higher than on the previous day, and that one is higher than on the day before it.\n\n- `pay_day`, `day_total`\n- `prev_total`, `prev2_total`: the totals of the two existing days before\n- sorted by `pay_day`",
+     "starter": "-- Your query",
+     "hints": [
+      "`LAG(day_total, 1)` and `LAG(day_total, 2)`",
+      "Comparisons with NULL drop the first two days by themselves."
+     ],
+     "solution": "WITH daily AS (\n    SELECT CAST(paid_at AS DATE) AS pay_day, SUM(amount) AS day_total\n    FROM pay.payments\n    WHERE status = 'success'\n      AND paid_at >= '20260101'\n    GROUP BY CAST(paid_at AS DATE)\n),\nx AS (\n    SELECT pay_day, day_total,\n           LAG(day_total, 1) OVER (ORDER BY pay_day) AS prev_total,\n           LAG(day_total, 2) OVER (ORDER BY pay_day) AS prev2_total\n    FROM daily\n)\nSELECT pay_day, day_total, prev_total, prev2_total\nFROM x\nWHERE day_total > prev_total\n  AND prev_total > prev2_total\nORDER BY pay_day;",
+     "explain": "`LAG(x, 2)` looks two rows back, so all three values stand side by side. The older solution joins the table to itself twice. For \"N in a row\" with a large or variable N, use gaps and islands instead.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d13-s05",
+     "type": "sql",
+     "title": "Exactly the same basket",
+     "topic": "classic: relational division",
+     "brief": "Orders that contain all of a set of products.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "Marketing plans a bundle. Find all orders that contain products from **all three** of these categories: Smartphones (**7**), Audio (**10**) and Cookware (**12**).\n\n- `order_id`, `customer_id`\n- `items`: number of all order lines of this order\n- sorted by `order_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Group by order.",
+      "`COUNT(DISTINCT CASE WHEN category_id IN (...) THEN category_id END) = 3`",
+      "Do not filter the lines in WHERE, because all of them count for `items`."
+     ],
+     "solution": "SELECT o.order_id, o.customer_id, COUNT(*) AS items\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nJOIN market.products AS p ON p.product_id = oi.product_id\nGROUP BY o.order_id, o.customer_id\nHAVING COUNT(DISTINCT CASE WHEN p.category_id IN (7, 10, 12) THEN p.category_id END) = 3\nORDER BY o.order_id;",
+     "explain": "\"Contains all of\" is called relational division. Count the **distinct** wanted categories per order and compare with the size of the list. Without DISTINCT, three smartphones would also give 3. With `WHERE category_id IN (7, 10, 12)` you would lose the other lines, and `items` would be wrong.",
+     "pg": "`COUNT(DISTINCT p.category_id) FILTER (WHERE p.category_id IN (7, 10, 12)) = 3`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d13-s06",
+     "type": "sql",
+     "title": "Swap without a third hand",
+     "topic": "classic: conditional UPDATE",
+     "brief": "Correct mixed-up values in one statement.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "In `#sellers (seller_id, name, kind)`, the import mixed up the kinds: everybody marked `person` is a `company`, and the other way round. Other kinds and NULL are right.\n\nCorrect it with **one** UPDATE.",
+     "starter": "-- one UPDATE",
+     "hints": [
+      "What happens if you run two separate UPDATEs?",
+      "A CASE inside SET handles both directions at once."
+     ],
+     "solution": "UPDATE #sellers\nSET kind = CASE kind WHEN 'person' THEN 'company' ELSE 'person' END\nWHERE kind IN ('person', 'company');",
+     "explain": "Two UPDATEs in a row would turn everybody into the same kind: the second one would also catch the rows of the first. In a single statement, all rows are read with their **old** values. The WHERE protects all other kinds.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT seller_id, kind FROM #sellers ORDER BY seller_id;",
+      "setup": "CREATE TABLE #sellers (seller_id INT NOT NULL PRIMARY KEY, name NVARCHAR(50) NOT NULL, kind VARCHAR(20) NULL);\nINSERT INTO #sellers (seller_id, name, kind)\nVALUES (1, N'Aziz', 'company'), (2, N'Humo Plus', 'person'), (3, N'Lola', 'company'), (4, N'State Post', 'agency'), (5, N'Unknown', NULL), (6, N'Silk Road', 'person');",
+      "ordered": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: interview classics",
+   "cheat": "```\nclass CountDown:                       # an iterator by hand\n    def __init__(self, n): self.n = n\n    def __iter__(self): return self\n    def __next__(self):\n        if self.n == 0: raise StopIteration\n        self.n -= 1\n        return self.n + 1\n\nit = iter([1, 2, 3]);  next(it);  next(it, None)       # default instead of StopIteration\n(x * x for x in numbers)                                # generator expression: lazy\nyield from other_generator()                            # pass on all its values\nsys.getsizeof(obj)                                      # size of the object in bytes\n```\n\n**In a live-coding interview**\n\n1. Repeat the task in your own words and ask about edge cases: empty input, duplicates, order, size.\n2. Give one example with its expected output.\n3. Say the simple solution and its cost, then the better one.\n4. Write clean code, talk while you write, use good names.\n5. Walk through your example line by line before you say \"done\".",
+   "tasks": [
+    {
+     "id": "d13-p01",
+     "type": "python",
+     "title": "An iterator by hand",
+     "topic": "__iter__, __next__, StopIteration",
+     "brief": "Look one item ahead without losing it.",
+     "minutes": 9,
+     "level": 3,
+     "ticket": "Parsers often need to look at the next item without taking it. Write a class `Peekable(items)` for any iterable:\n\n- it is an iterator itself: works in `for` and with `next()`\n- `peek(default=None)`: returns the next item without consuming it, or `default` at the end\n- `bool(p)`: True while there is something left\n- it must be lazy: never read more than one item ahead",
+     "starter": "class Peekable:\n    def __init__(self, items):\n        pass",
+     "hints": [
+      "Keep the next item in a buffer attribute.",
+      "`next(iterator, marker)` returns the marker at the end instead of raising.",
+      "Use your own `object()` as the marker and compare with `is`."
+     ],
+     "tests": [
+      {
+       "name": "works in a for loop",
+       "code": "expect(list(Peekable([1, 2, 3])), [1, 2, 3], 'list(Peekable([1, 2, 3]))')"
+      },
+      {
+       "name": "peek does not consume",
+       "code": "p = Peekable('ab')\nexpect((p.peek(), p.peek(), next(p), p.peek(), next(p), p.peek('end')), ('a', 'a', 'a', 'b', 'b', 'end'), 'sequence of calls')"
+      },
+      {
+       "name": "StopIteration at the end",
+       "code": "p = Peekable([])\nexpect_raises(StopIteration, lambda: next(p))\nexpect(p.peek(), None, 'peek() at the end')"
+      },
+      {
+       "name": "bool",
+       "code": "p = Peekable([0])\nexpect((bool(p), next(p), bool(p)), (True, 0, False), '(bool, next, bool)')"
+      },
+      {
+       "name": "None is a real item",
+       "code": "p = Peekable([None, 1])\nexpect((bool(p), next(p), next(p)), (True, None, 1), '(bool, next, next)')"
+      },
+      {
+       "name": "lazy",
+       "code": "import itertools\nseen = []\ndef source():\n    for i in itertools.count():\n        seen.append(i); yield i\np = Peekable(source())\nnext(p); p.peek()\nexpect_true(len(seen) <= 2, 'read too far ahead: ' + str(seen))"
+      }
+     ],
+     "solution": "class Peekable:\n    _EMPTY = object()\n\n    def __init__(self, items):\n        self._iterator = iter(items)\n        self._buffer = self._EMPTY\n\n    def _fill(self):\n        if self._buffer is self._EMPTY:\n            self._buffer = next(self._iterator, self._EMPTY)\n        return self._buffer is not self._EMPTY\n\n    def peek(self, default=None):\n        return self._buffer if self._fill() else default\n\n    def __iter__(self):\n        return self\n\n    def __next__(self):\n        if not self._fill():\n            raise StopIteration\n        item, self._buffer = self._buffer, self._EMPTY\n        return item\n\n    def __bool__(self):\n        return self._fill()",
+     "explain": "The object keeps at most one item in a buffer. A private marker object means \"nothing there\", because `None` could be a real item. `for` calls `iter()` once and then `next()` until `StopIteration`: that is the entire protocol behind every loop in Python."
+    },
+    {
+     "id": "d13-p02",
+     "type": "python",
+     "title": "First character that appears once",
+     "topic": "classic: counting",
+     "brief": "Warm-up question from phone screens.",
+     "minutes": 5,
+     "level": 1,
+     "drill": true,
+     "ticket": "Write `first_unique(text)` that returns the first character that occurs exactly once, or `None`. Upper and lower case are different characters. Two passes over the text are fine; a nested loop is not.",
+     "starter": "def first_unique(text):\n    pass",
+     "hints": [
+      "Count all characters first.",
+      "Then go through the **text** again, not through the counter keys alone."
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "expect(first_unique('abacbd'), 'c', \"first_unique('abacbd')\")"
+      },
+      {
+       "name": "none",
+       "code": "expect(first_unique('aabb'), None, \"first_unique('aabb')\")"
+      },
+      {
+       "name": "case matters",
+       "code": "expect(first_unique('aAbb'), 'a', \"first_unique('aAbb')\")"
+      },
+      {
+       "name": "empty",
+       "code": "expect(first_unique(''), None, \"first_unique('')\")"
+      }
+     ],
+     "solution": "from collections import Counter\n\n\ndef first_unique(text):\n    counts = Counter(text)\n    for ch in text:\n        if counts[ch] == 1:\n            return ch\n    return None",
+     "explain": "First pass: count. Second pass in the original order: the first with a count of 1. O(n). `text.count(ch)` inside the loop would scan the text again for every character, O(n²)."
+    },
+    {
+     "id": "d13-p03",
+     "type": "python",
+     "title": "Group the anagrams",
+     "topic": "classic: dict with a computed key",
+     "brief": "Words with the same letters belong together.",
+     "minutes": 6,
+     "level": 2,
+     "drill": true,
+     "ticket": "Write `group_anagrams(words)`. Words with the same letters in a different order belong to one group. Return a list of groups:\n\n- inside a group, the words keep their input order\n- the groups are ordered by the first appearance of their first word\n- upper and lower case do not matter for the comparison, but the words stay as they are",
+     "starter": "def group_anagrams(words):\n    pass",
+     "hints": [
+      "Which value is the same for `eat`, `tea` and `ate`?",
+      "`groups.setdefault(key, []).append(word)`"
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "expect(group_anagrams(['eat', 'tea', 'tan', 'ate', 'nat', 'bat']), [['eat', 'tea', 'ate'], ['tan', 'nat'], ['bat']], 'group_anagrams(...)')"
+      },
+      {
+       "name": "case",
+       "code": "expect(group_anagrams(['Ona', 'ano']), [['Ona', 'ano']], \"group_anagrams(['Ona', 'ano'])\")"
+      },
+      {
+       "name": "letters count, not only their set",
+       "code": "expect(group_anagrams(['aab', 'abb']), [['aab'], ['abb']], \"group_anagrams(['aab', 'abb'])\")"
+      },
+      {
+       "name": "empty",
+       "code": "expect(group_anagrams([]), [], 'group_anagrams([])')"
+      }
+     ],
+     "solution": "def group_anagrams(words):\n    groups = {}\n    for word in words:\n        key = \"\".join(sorted(word.lower()))\n        groups.setdefault(key, []).append(word)\n    return list(groups.values())",
+     "explain": "The trick is a key that is equal for all members of a group: the sorted letters. The same idea groups duplicate customers by a normalised phone number or companies by a cleaned name. Dicts keep insertion order, so the groups come out as required."
+    },
+    {
+     "id": "d13-p04",
+     "type": "python",
+     "title": "Product of all others",
+     "topic": "classic: prefix and suffix",
+     "brief": "Without division, in linear time.",
+     "minutes": 8,
+     "level": 3,
+     "ticket": "Write `products_except_self(numbers)`: the result at position `i` is the product of all numbers **except** `numbers[i]`. Do not use division (there may be zeros), and do not multiply everything again for each position.\n\n```\nproducts_except_self([1, 2, 3, 4])  ->  [24, 12, 8, 6]\n```",
+     "starter": "def products_except_self(numbers):\n    pass",
+     "hints": [
+      "What do you get if you go from left to right and store the product of everything **before** position i?",
+      "Repeat from the right and multiply both."
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "expect(products_except_self([1, 2, 3, 4]), [24, 12, 8, 6], 'products_except_self([1, 2, 3, 4])')"
+      },
+      {
+       "name": "one zero",
+       "code": "expect(products_except_self([2, 0, 5]), [0, 10, 0], 'products_except_self([2, 0, 5])')"
+      },
+      {
+       "name": "two zeros",
+       "code": "expect(products_except_self([0, 3, 0]), [0, 0, 0], 'products_except_self([0, 3, 0])')"
+      },
+      {
+       "name": "negative numbers",
+       "code": "expect(products_except_self([-1, 2]), [2, -1], 'products_except_self([-1, 2])')"
+      },
+      {
+       "name": "one number",
+       "code": "expect(products_except_self([7]), [1], 'products_except_self([7])')"
+      },
+      {
+       "name": "linear work",
+       "code": "class N(int):\n    ops = 0\n    def __mul__(self, o): N.ops += 1; return N(int(self) * int(o))\n    __rmul__ = __mul__\nproducts_except_self([N(1)] * 500)\nexpect_true(N.ops <= 2100, 'too many multiplications for 500 numbers: ' + str(N.ops))"
+      }
+     ],
+     "solution": "def products_except_self(numbers):\n    result = [1] * len(numbers)\n    left = 1\n    for i, number in enumerate(numbers):\n        result[i] = left\n        left = left * number\n    right = 1\n    for i in range(len(numbers) - 1, -1, -1):\n        result[i] = result[i] * right\n        right = right * numbers[i]\n    return result",
+     "explain": "The product of all others is (product of everything on the left) times (product of everything on the right). One pass from each side. Prefix sums work the same way: a running total lets you answer \"sum from day a to day b\" with one subtraction."
+    },
+    {
+     "id": "d13-p05",
+     "type": "python",
+     "kind": "fix",
+     "title": "The file that did not fit",
+     "topic": "memory-friendly processing",
+     "brief": "Fix a function that loads everything at once.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "`largest_payments` works on small files and dies with `MemoryError` on the 20 GB file, because it keeps all rows.\n\nRewrite it so that it never holds more than `n` rows (plus the current one). The result stays the same: the `n` rows with the highest amount as tuples `(amount, payment_id)`, highest first; for equal amounts the higher `payment_id` first. `lines` is an iterator over texts like `17,2500.50`.",
+     "starter": "def largest_payments(lines, n):\n    rows = []\n    for line in lines:\n        payment_id, amount = line.strip().split(\",\")\n        rows.append((float(amount), int(payment_id)))\n    rows.sort(reverse=True)\n    return rows[:n]",
+     "hints": [
+      "Do you need all rows to know the best ten?",
+      "Write a generator that yields the parsed tuples.",
+      "`heapq.nlargest(n, iterable)`"
+     ],
+     "tests": [
+      {
+       "name": "result",
+       "code": "expect(largest_payments(iter(['1,10', '2,50.5', '3,20', '4,50.5']), 3), [(50.5, 4), (50.5, 2), (20.0, 3)], 'largest_payments(lines, 3)')"
+      },
+      {
+       "name": "fewer rows than n",
+       "code": "expect(largest_payments(iter(['1,10']), 5), [(10.0, 1)], 'largest_payments(lines, 5)')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(largest_payments(iter([]), 5), [], 'largest_payments([], 5)')"
+      },
+      {
+       "name": "memory stays small",
+       "code": "import tracemalloc\ndef lines():\n    for i in range(60000): yield f'{i},{(i * 7919) % 100003}'\ntracemalloc.start()\nr = largest_payments(lines(), 10)\npeak = tracemalloc.get_traced_memory()[1]\ntracemalloc.stop()\nexpect(len(r), 10, 'number of rows')\nexpect_true(peak < 1000000, 'the function used ' + str(peak // 1024) + ' KB for 60,000 rows. It still keeps them all')"
+      }
+     ],
+     "solution": "import heapq\n\n\ndef parse(lines):\n    for line in lines:\n        payment_id, amount = line.strip().split(\",\")\n        yield float(amount), int(payment_id)\n\n\ndef largest_payments(lines, n):\n    return heapq.nlargest(n, parse(lines))",
+     "explain": "`heapq.nlargest` keeps a small heap of the best `n` rows and compares each new row only with the smallest of them: O(rows · log n) time and O(n) memory. A generator feeds it row by row. Databases do the same for `TOP (n) ... ORDER BY`."
+    },
+    {
+     "id": "d13-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "References and copies",
+     "topic": "mutability, copies, identity",
+     "minutes": 4,
+     "ticket": "```python\na = [1, [2, 3]]\nb = a\nc = a[:]\nb.append(4)\nc[1].append(9)\nprint(a, len(c))\n```",
+     "questions": [
+      {
+       "prompt": "What is printed?",
+       "type": "choice",
+       "options": [
+        "[1, [2, 3, 9], 4] 2",
+        "[1, [2, 3], 4] 2",
+        "[1, [2, 3, 9], 4] 3"
+       ],
+       "answer": 0,
+       "explain": "`b` is only a second name for the same list. `c` is a new outer list, but its inner list is still shared: a **shallow** copy. `copy.deepcopy` copies everything."
+      },
+      {
+       "prompt": "What is the difference between `is` and `==`?",
+       "type": "choice",
+       "options": [
+        "`is` compares identity, `==` compares values",
+        "There is none for numbers and texts",
+        "`==` is faster"
+       ],
+       "answer": 0,
+       "explain": "`[1] == [1]` is True, `[1] is [1]` is False. Use `is` only for `None` and for marker objects. For small numbers `is` may be True by accident, because Python reuses them."
+      },
+      {
+       "prompt": "Which of these can be a dict key?",
+       "type": "choice",
+       "options": [
+        "(1, 'a')",
+        "[1, 'a']",
+        "{'a': 1}"
+       ],
+       "answer": 0,
+       "explain": "Keys must be hashable, and mutable containers are not. A tuple is hashable if all its parts are."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d13-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What does ACID mean?",
+       "a": "**Atomicity:** a transaction happens completely or not at all. **Consistency:** constraints and rules hold before and after it. **Isolation:** parallel transactions do not see each other's half-finished work; how strictly depends on the isolation level. **Durability:** what is committed survives a crash, because it was written to the log first.\n\nExample: a money transfer. Without atomicity, the amount could leave one account and never arrive in the other.",
+       "topic": "transactions"
+      },
+      {
+       "q": "Which isolation levels do you know, and what is the default in SQL Server?",
+       "a": "READ UNCOMMITTED allows dirty reads. READ COMMITTED is the default: I only see committed data, but reading twice may give different values. REPEATABLE READ keeps read rows stable, SERIALIZABLE also prevents new rows from appearing. The stricter, the more blocking.\n\nSNAPSHOT and READ_COMMITTED_SNAPSHOT use row versions, so readers do not block writers. PostgreSQL works that way by default.",
+       "topic": "transactions"
+      },
+      {
+       "q": "Tell me about a mistake you made at work and what you learned.",
+       "a": "They want honesty and a change in behaviour. Structure: situation, mistake, effect, repair, lesson.\n\nExample frame: \"I ran an UPDATE with a wrong join and changed too many rows in a test table. I noticed it because the row count was higher than expected, and restored the table from the staging data. Since then, I run the WHERE as a SELECT first, work inside a transaction and compare @@ROWCOUNT before I commit.\" Use a real story of your own.",
+       "topic": "behavioural"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d13-b01",
+     "type": "sql",
+     "title": "Suspicious transfers",
+     "topic": "self join on time, window functions, fintech classic",
+     "brief": "Find wallets that pass money on within a few days.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Anti-fraud asks for **pass-through** wallets: money comes in and leaves again quickly. In `pay.wallet_transactions` (only status `ok`), find pairs of\n\n- money coming in: a `transfer_in` or `topup` of at least **300,000**\n- a **later** `transfer_out` or `withdrawal` of the **same** wallet within **5 days** after it (`DATEDIFF(MINUTE, in, out) <= 5 * 24 * 60`)\n- the outgoing amount is between **70% and 100%** of the incoming amount\n\nFor every incoming transaction take only the **first** matching outgoing transaction (by time, then `txn_id`). Return:\n\n- `wallet_id`\n- `in_time`, `in_type`, `in_amount`\n- `out_time`, `out_type`, `out_amount`\n- sorted by `in_time`, then `wallet_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Join the table to itself: `i` for incoming, `o` for outgoing.",
+      "All conditions that connect the two rows go into ON.",
+      "Number the matches per incoming transaction and keep the first."
+     ],
+     "solution": "WITH pairs AS (\n    SELECT i.wallet_id,\n           i.txn_id AS in_id,\n           i.txn_time AS in_time,\n           i.txn_type AS in_type,\n           i.amount AS in_amount,\n           o.txn_time AS out_time,\n           o.txn_type AS out_type,\n           o.amount AS out_amount,\n           ROW_NUMBER() OVER (PARTITION BY i.txn_id ORDER BY o.txn_time, o.txn_id) AS rn\n    FROM pay.wallet_transactions AS i\n    JOIN pay.wallet_transactions AS o\n         ON o.wallet_id = i.wallet_id\n        AND o.txn_time > i.txn_time\n        AND DATEDIFF(MINUTE, i.txn_time, o.txn_time) <= 5 * 24 * 60\n        AND o.txn_type IN ('transfer_out', 'withdrawal')\n        AND o.status = 'ok'\n        AND o.amount BETWEEN 0.70 * i.amount AND i.amount\n    WHERE i.txn_type IN ('transfer_in', 'topup')\n      AND i.status = 'ok'\n      AND i.amount >= 300000\n)\nSELECT wallet_id, in_time, in_type, in_amount, out_time, out_type, out_amount\nFROM pairs\nWHERE rn = 1\nORDER BY in_time, wallet_id;",
+     "explain": "A self join with an inequality on time pairs every incoming payment with all candidates that follow; `ROW_NUMBER` keeps the first. Such range joins can explode on large tables, so the equality on `wallet_id` and an index on `(wallet_id, txn_time)` are essential. Fintech and bank interviews love this kind of question; ask what \"quickly\" means before you write anything.",
+     "pg": "`o.txn_time <= i.txn_time + INTERVAL '5 days'`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d13-b02",
+     "type": "python",
+     "title": "Rate limiter",
+     "topic": "design question: deque, dict, time",
+     "brief": "Allow at most N requests per user in a time window.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "A classic small design question. An API allows each client at most `limit` requests within any `window` seconds.\n\nWrite a class `RateLimiter(limit, window)`:\n\n- `allow(client, now)`: returns True and records the request if the client made fewer than `limit` **allowed** requests in the interval `(now - window, now]`; otherwise returns False and records nothing. `now` is a number of seconds and never goes backwards\n- `remaining(client, now)`: how many requests the client could make right now\n- `retry_after(client, now)`: seconds until the next request would be allowed; 0 if one is allowed now\n- `active_clients(now)`: number of clients with at least one request inside the window. Clients without recent requests must be **removed** from memory by this call\n\nThe memory per client must not exceed `limit` entries.",
+     "starter": "from collections import defaultdict, deque\n\n\nclass RateLimiter:\n    def __init__(self, limit, window):\n        pass",
+     "hints": [
+      "A dict from client to a deque of times.",
+      "A helper that removes everything older than `now - window` is used by all methods.",
+      "`list(self._requests)` makes a copy, so that you may delete while looping."
+     ],
+     "tests": [
+      {
+       "name": "limit inside the window",
+       "code": "r = RateLimiter(2, 10)\nexpect([r.allow('a', t) for t in (0, 1, 2)], [True, True, False], 'three requests')"
+      },
+      {
+       "name": "the window slides",
+       "code": "r = RateLimiter(2, 10)\nr.allow('a', 0); r.allow('a', 5)\nexpect([r.allow('a', 9), r.allow('a', 10), r.allow('a', 14), r.allow('a', 15)], [False, True, False, True], 'requests at 9, 10, 14, 15')"
+      },
+      {
+       "name": "refused requests do not count",
+       "code": "r = RateLimiter(1, 10)\nr.allow('a', 0)\nfor t in range(1, 10): r.allow('a', t)\nexpect(r.allow('a', 10), True, 'request at 10')"
+      },
+      {
+       "name": "clients are independent",
+       "code": "r = RateLimiter(1, 10)\nexpect((r.allow('a', 0), r.allow('b', 0), r.allow('a', 1)), (True, True, False), 'two clients')"
+      },
+      {
+       "name": "remaining and retry_after",
+       "code": "r = RateLimiter(2, 10)\nexpect((r.remaining('a', 0), r.retry_after('a', 0)), (2, 0), 'new client')\nr.allow('a', 0); r.allow('a', 4)\nexpect((r.remaining('a', 6), r.retry_after('a', 6)), (0, 4), 'full client at 6')\nexpect((r.remaining('a', 10), r.retry_after('a', 10)), (1, 0), 'at 10')"
+      },
+      {
+       "name": "active_clients forgets old clients",
+       "code": "r = RateLimiter(5, 10)\nr.allow('a', 0); r.allow('b', 8)\nexpect((r.active_clients(9), r.active_clients(12), r.active_clients(30)), (2, 1, 0), 'active clients at 9, 12, 30')\nstores = [v for v in vars(r).values() if hasattr(v, '__len__') and not isinstance(v, str)]\nexpect_true(all(len(s) == 0 for s in stores), 'old clients are still stored')"
+      }
+     ],
+     "solution": "from collections import defaultdict, deque\n\n\nclass RateLimiter:\n    def __init__(self, limit, window):\n        self.limit = limit\n        self.window = window\n        self._requests = defaultdict(deque)\n\n    def _recent(self, client, now):\n        times = self._requests[client]\n        while times and times[0] <= now - self.window:\n            times.popleft()\n        return times\n\n    def allow(self, client, now):\n        times = self._recent(client, now)\n        if len(times) >= self.limit:\n            return False\n        times.append(now)\n        return True\n\n    def remaining(self, client, now):\n        return self.limit - len(self._recent(client, now))\n\n    def retry_after(self, client, now):\n        times = self._recent(client, now)\n        if len(times) < self.limit:\n            return 0\n        return times[0] + self.window - now\n\n    def active_clients(self, now):\n        for client in list(self._requests):\n            if not self._recent(client, now):\n                del self._requests[client]\n        return len(self._requests)",
+     "explain": "One deque per client holds the times of its allowed requests. Old ones leave on the left, new ones enter on the right, so every request is added and removed once: constant time on average. Passing `now` as an argument makes the class testable without waiting. Follow-up questions to expect: what if there are several servers (a shared store such as Redis), and what does an approximate counter save?"
+    }
+   ]
+  }
+ ]
+}

@@ -11,7 +11,7 @@
     },
     window.DEFORGE_CONFIG || {}
   );
-  DF.VERSION = "1.0.0";
+  DF.VERSION = "1.2.1";
 
   /* ---------- DOM ---------- */
   DF.h = function (tag, attrs, ...kids) {
@@ -22,7 +22,7 @@
         if (v == null || v === false) continue;
         if (k === "class") el.className = v;
         else if (k === "html") el.innerHTML = v;
-        else if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+        else if (k === "style" && typeof v === "object") Object.keys(v).forEach((p) => { if (p.slice(0, 2) === "--") el.style.setProperty(p, v[p]); else el.style[p] = v[p]; });
         else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
         else if (k === "dataset") Object.assign(el.dataset, v);
         else if (v === true) el.setAttribute(k, "");
@@ -65,7 +65,7 @@
       } else if (/^\s*\|/.test(line)) {
         const rows = [];
         while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(lines[i++]);
-        const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const cells = (r) => r.trim().replace(/^\||\|$/g, "").replace(/\\\|/g, "\u0001").split("|").map((c) => c.replace(/\u0001/g, "|").trim());
         let html = '<div class="md-table"><table>';
         rows.forEach((r, n) => {
           if (/^\s*\|[\s:|-]+\|\s*$/.test(r)) return;
@@ -78,9 +78,15 @@
         while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*] /, ""));
         out.push("<ul>" + items.map((x) => "<li>" + inline(x) + "</li>").join("") + "</ul>");
       } else if (/^\s*\d+\. /.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*\d+\. /.test(lines[i])) items.push(lines[i++].replace(/^\s*\d+\. /, ""));
-        out.push("<ol>" + items.map((x) => "<li>" + inline(x) + "</li>").join("") + "</ol>");
+        const items = [], start = parseInt(line, 10) || 1;
+        while (i < lines.length && /^\s*\d+\. /.test(lines[i])) {
+          let item = inline(lines[i++].replace(/^\s*\d+\. /, ""));
+          const sub = [];
+          while (i < lines.length && /^\s{2,}[-*] /.test(lines[i])) sub.push(lines[i++].replace(/^\s*[-*] /, ""));
+          if (sub.length) item += "<ul>" + sub.map((x) => "<li>" + inline(x) + "</li>").join("") + "</ul>";
+          items.push(item);
+        }
+        out.push("<ol" + (start > 1 ? ' start="' + start + '"' : "") + ">" + items.map((x) => "<li>" + x + "</li>").join("") + "</ol>");
       } else if (/^#{2,4} /.test(line)) {
         const lvl = line.match(/^#+/)[0].length;
         out.push("<h" + (lvl + 1) + ">" + inline(line.replace(/^#+ /, "")) + "</h" + (lvl + 1) + ">");

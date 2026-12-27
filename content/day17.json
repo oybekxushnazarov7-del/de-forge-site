@@ -1,0 +1,635 @@
+{
+ "id": "d17",
+ "title": "Concurrency",
+ "intro": "Everything works until two people do it at the same time. Today you build race conditions and deadlocks on purpose, and then you write code that survives them.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: many users, one truth",
+   "cheat": "```\n-- check and change in ONE statement: no other session can slip in between\nUPDATE lab.stock SET qty = qty - @n WHERE product_id = @id AND qty >= @n;\nIF @@ROWCOUNT = 0 THROW 50001, 'not enough stock', 1;\n\n-- take the next job from a queue; other workers skip rows that are locked\nWITH next_job AS (\n    SELECT TOP (1) * FROM lab.jobs WITH (UPDLOCK, READPAST, ROWLOCK)\n    WHERE status = 'new' ORDER BY job_id\n)\nUPDATE next_job SET status = 'running' OUTPUT inserted.job_id;\n\n-- optimistic locking: the version must still be the one I have read\nUPDATE t SET name = @name, version_no = version_no + 1 WHERE id = @id AND version_no = @version;\n```\n\n- **Lost update:** two sessions read 10, both write 9. Cure: calculate inside the UPDATE, or lock while reading (`UPDLOCK`), or check a version.\n- **Deadlock:** A waits for B and B waits for A. SQL Server ends one of them with error **1205**. Cure: touch tables and rows always in the same order, keep transactions short, have good indexes, and **retry** after 1205.\n- **Idempotent write:** the same request twice has the effect of one. Give each request a key, make the key unique in the table, and answer a repetition with the stored result.\n- Row versioning (`READ_COMMITTED_SNAPSHOT`, `SNAPSHOT`) lets readers see the last committed version instead of waiting for writers.",
+   "tasks": [
+    {
+     "id": "d17-s01",
+     "type": "sql",
+     "kind": "fix",
+     "title": "The race for the last item",
+     "topic": "lost update, atomic UPDATE",
+     "brief": "Fix a sale procedure that oversells.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "`lab.sell` works in every test. On Black Friday, the stock became **negative**: two sessions read \"1 left\" at the same moment, and both sold it.\n\nFix the procedure: check and change the stock in **one** UPDATE statement, without reading the quantity into a variable first. If there is not enough stock (or no such product), `THROW 50001, 'not enough stock', 1`.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.sell\n    @product_id INT,\n    @n INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n    DECLARE @qty INT;\n\n    SELECT @qty = qty FROM #stock WHERE product_id = @product_id;\n\n    IF @qty IS NULL OR @qty < @n\n        THROW 50001, 'not enough stock', 1;\n\n    UPDATE #stock\n    SET qty = @qty - @n\n    WHERE product_id = @product_id;\nEND;",
+     "hints": [
+      "What can happen between the SELECT and the UPDATE?",
+      "Put the condition `qty >= @n` into the WHERE of the UPDATE.",
+      "`@@ROWCOUNT = 0` means: nothing was sold."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.sell\n    @product_id INT,\n    @n INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    UPDATE #stock\n    SET qty = qty - @n\n    WHERE product_id = @product_id\n      AND qty >= @n;\n\n    IF @@ROWCOUNT = 0\n        THROW 50001, 'not enough stock', 1;\nEND;",
+     "explain": "Between SELECT and UPDATE, any number of other sessions can run. A single UPDATE locks the row, checks the condition on the **current** value and writes, all as one step. The second session waits a moment, sees `qty = 0`, matches no row, and gets the error. Tests with one user never find this kind of bug, so you have to see it in the code.",
+     "pg": "The same UPDATE works in every database.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY EXEC lab.sell 1, 3; INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.sell 1, 8; INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.sell 2, 1; INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.sell 9, 1; INSERT INTO #log VALUES (4, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (4, ERROR_NUMBER()); END CATCH;\nSELECT 'call ' + CAST(step AS VARCHAR(5)) AS what, error_no AS result FROM #log\nUNION ALL SELECT 'stock ' + CAST(product_id AS VARCHAR(5)), qty FROM #stock ORDER BY what;",
+      "setup": "CREATE TABLE #stock (product_id INT NOT NULL PRIMARY KEY, qty INT NOT NULL);\nINSERT INTO #stock (product_id, qty) VALUES (1, 10), (2, 1);",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "SELECT\\s+@\\w+\\s*=",
+        "need": false,
+        "msg": "It behaves well with one user, but it still reads the quantity into a variable before the UPDATE. Another session can change it in between."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d17-l01",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: build a deadlock",
+     "topic": "deadlock, error 1205, lock order",
+     "minutes": 14,
+     "ticket": "Two query windows in SSMS, A and B, both in `DEForge`. You will produce the most feared error of SQL Server, on purpose.\n\n**1. Prepare** (A):\n\n```\nDROP TABLE IF EXISTS lab.accounts;\nCREATE TABLE lab.accounts (id INT NOT NULL PRIMARY KEY, balance INT NOT NULL);\nINSERT INTO lab.accounts (id, balance) VALUES (1, 1000), (2, 1000);\n```\n\n**2.** Run these steps in exactly this order:\n\n```\n-- A, step 1\nBEGIN TRANSACTION;\nUPDATE lab.accounts SET balance = balance - 100 WHERE id = 1;\n\n-- B, step 2\nBEGIN TRANSACTION;\nUPDATE lab.accounts SET balance = balance - 50 WHERE id = 2;\n\n-- A, step 3 (it waits)\nUPDATE lab.accounts SET balance = balance + 100 WHERE id = 2;\n\n-- B, step 4\nUPDATE lab.accounts SET balance = balance + 50 WHERE id = 1;\n```\n\n**3.** Within about five seconds, one window shows an error. In the **other** window run `COMMIT;`, then in both windows:\n\n```\nSELECT @@TRANCOUNT AS open_transactions;\nSELECT id, balance FROM lab.accounts ORDER BY id;\n```\n\n**4.** Clean up: `DROP TABLE lab.accounts;`",
+     "questions": [
+      {
+       "prompt": "Which error number does the losing window show?",
+       "type": "value",
+       "accept": [
+        "1205"
+       ],
+       "explain": "\"Transaction was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction.\""
+      },
+      {
+       "prompt": "What does `@@TRANCOUNT` show in the losing window?",
+       "type": "value",
+       "accept": [
+        "0"
+       ],
+       "explain": "The victim's transaction was rolled back completely, not only the last statement. The application has to start it again from the beginning."
+      },
+      {
+       "prompt": "Why did it happen?",
+       "type": "choice",
+       "options": [
+        "A held row 1 and wanted row 2; B held row 2 and wanted row 1",
+        "Both wanted to change the same row",
+        "The table had no index"
+       ],
+       "answer": 0,
+       "explain": "A circle of waiting. No amount of patience solves it, so SQL Server looks for such circles every few seconds and removes the cheapest participant."
+      },
+      {
+       "prompt": "Both transfers update the smaller id **first**. What happens now?",
+       "type": "choice",
+       "options": [
+        "The second one waits at its first step, then both succeed",
+        "Still a deadlock",
+        "An error at once"
+       ],
+       "answer": 0,
+       "explain": "With a common order there can be a queue, but never a circle. This rule prevents most deadlocks."
+      },
+      {
+       "prompt": "What should a program do when it receives error 1205?",
+       "type": "choice",
+       "options": [
+        "Wait a short random time and run the whole transaction again, a few times at most",
+        "Ignore it",
+        "Run only the last statement again"
+       ],
+       "answer": 0,
+       "explain": "Deadlocks cannot be excluded completely, so every serious loader has a retry, exactly like `call_with_retry` from day 4."
+      }
+     ]
+    },
+    {
+     "id": "d17-s02",
+     "type": "sql",
+     "title": "Next, please",
+     "topic": "work queue, UPDATE through a CTE with OUTPUT",
+     "brief": "Let several workers take jobs without collisions.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#jobs (job_id, priority, status, worker, taken_at)` is a work queue. Write the procedure **`lab.take_jobs`** with `@worker VARCHAR(20)` and `@n INT`. In **one statement** it takes the next `@n` jobs with status `new` (highest `priority` first, then lowest `job_id`):\n\n- set `status = 'running'`, `worker = @worker`, `taken_at = SYSDATETIME()`\n- return the taken jobs: one column `job_id` (via `OUTPUT`)\n- several workers call it at the same time: lock the rows while reading and skip rows locked by others with the hints `UPDLOCK, READPAST, ROWLOCK`",
+     "starter": "CREATE OR ALTER PROCEDURE lab.take_jobs\n    @worker VARCHAR(20),\n    @n INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "A CTE with `TOP (@n)` and `ORDER BY` picks the rows; the UPDATE goes through the CTE.",
+      "The hints stand directly after the table name: `FROM #jobs WITH (UPDLOCK, READPAST, ROWLOCK)`.",
+      "`OUTPUT inserted.job_id` returns the taken ids."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.take_jobs\n    @worker VARCHAR(20),\n    @n INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    WITH next_jobs AS (\n        SELECT TOP (@n) job_id, status, worker, taken_at\n        FROM #jobs WITH (UPDLOCK, READPAST, ROWLOCK)\n        WHERE status = 'new'\n        ORDER BY priority DESC, job_id\n    )\n    UPDATE next_jobs\n    SET status = 'running',\n        worker = @worker,\n        taken_at = SYSDATETIME()\n    OUTPUT inserted.job_id;\nEND;",
+     "explain": "`UPDLOCK` reserves the rows for the following update, `READPAST` lets other workers jump over reserved rows instead of waiting. Selecting and marking happen in one statement, so no job is taken twice. For moderate loads, such a table replaces a message broker, and it is a popular design question: \"how would you build a queue in SQL Server?\"",
+     "pg": "`UPDATE jobs SET ... WHERE job_id IN (SELECT job_id FROM jobs WHERE status = 'new' ORDER BY priority DESC, job_id LIMIT 2 FOR UPDATE SKIP LOCKED) RETURNING job_id;`",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #taken (job_id INT NOT NULL);\nINSERT INTO #taken (job_id) EXEC lab.take_jobs 'w1', 2;\nINSERT INTO #taken (job_id) EXEC lab.take_jobs 'w2', 1;\nINSERT INTO #taken (job_id) EXEC lab.take_jobs 'w3', 10;\nSELECT j.job_id, j.status, j.worker, CASE WHEN j.taken_at IS NULL THEN 'no' ELSE 'yes' END AS has_time,\n       (SELECT COUNT(*) FROM #taken AS t WHERE t.job_id = j.job_id) AS times_returned\nFROM #jobs AS j ORDER BY j.job_id;",
+      "setup": "CREATE TABLE #jobs (job_id INT NOT NULL PRIMARY KEY, priority INT NOT NULL, status VARCHAR(10) NOT NULL, worker VARCHAR(20) NULL, taken_at DATETIME2(0) NULL);\nINSERT INTO #jobs (job_id, priority, status) VALUES (1, 1, 'new'), (2, 5, 'new'), (3, 1, 'done'), (4, 5, 'new'), (5, 9, 'new'), (6, 1, 'new'), (7, 3, 'done');",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "READPAST",
+        "need": true,
+        "msg": "It works for one worker. Add the locking hints UPDLOCK, READPAST, ROWLOCK for several workers."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d17-s03",
+     "type": "sql",
+     "title": "Somebody else was faster",
+     "topic": "optimistic concurrency with a version number",
+     "brief": "Refuse to overwrite somebody else's change.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "Two employees open the same product, both edit it, and the second save silently destroys the first one. `#products (product_id, name, price, version_no)` has a version number to prevent that.\n\nCreate **`lab.save_product`** with `@product_id INT`, `@name NVARCHAR(50)`, `@price DECIMAL(12,2)`, `@version_no INT` (the version the user has **read**). In one UPDATE it saves name and price and increases `version_no` by 1, but only if the version is still the same. Otherwise `THROW 50009, 'changed by somebody else', 1`.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.save_product\n    @product_id INT,\n    @name NVARCHAR(50),\n    @price DECIMAL(12,2),\n    @version_no INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Put the version into the WHERE of the UPDATE.",
+      "Zero changed rows means: the version is no longer the one the user saw."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.save_product\n    @product_id INT,\n    @name NVARCHAR(50),\n    @price DECIMAL(12,2),\n    @version_no INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    UPDATE #products\n    SET name = @name,\n        price = @price,\n        version_no = version_no + 1\n    WHERE product_id = @product_id\n      AND version_no = @version_no;\n\n    IF @@ROWCOUNT = 0\n        THROW 50009, 'changed by somebody else', 1;\nEND;",
+     "explain": "Optimistic means: no lock while the user thinks, just a check when saving. Pessimistic locking would keep the row locked during the whole coffee break. SQL Server offers the data type `rowversion`, which changes automatically with every update. Web applications use the same idea with ETags.",
+     "pg": "Identical; the hidden column `xmin` can serve as a version.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY EXEC lab.save_product 1, N'Kettle 2 l', 210000, 1; INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.save_product 1, N'Kettle red', 199000, 1; INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.save_product 1, N'Kettle 2 l red', 215000, 2; INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, ERROR_NUMBER()); END CATCH;\nSELECT product_id AS id, name, price, version_no FROM #products\nUNION ALL SELECT 100 + step, N'call', 0, ISNULL(error_no, 0) FROM #log\nORDER BY id;",
+      "setup": "CREATE TABLE #products (product_id INT NOT NULL PRIMARY KEY, name NVARCHAR(50) NOT NULL, price DECIMAL(12,2) NOT NULL, version_no INT NOT NULL);\nINSERT INTO #products (product_id, name, price, version_no) VALUES (1, N'Kettle', 189000, 1), (2, N'Iron', 240000, 4);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d17-s04",
+     "type": "sql",
+     "title": "Pay once, even if you click twice",
+     "topic": "idempotency key",
+     "brief": "Make a payment procedure safe against repeated requests.",
+     "minutes": 12,
+     "level": 3,
+     "ticket": "The app sends a payment, the network breaks, and the app sends it **again**. The customer must be charged once. Every request carries a unique `@request_key`; the column `request_key` in `#payments (payment_id IDENTITY, request_key, order_id, amount)` has a UNIQUE constraint.\n\nCreate **`lab.pay`** with `@request_key VARCHAR(40)`, `@order_id INT`, `@amount DECIMAL(12,2)`:\n\n- new key: insert the payment and return its `payment_id` (one row, one column)\n- known key: insert nothing and return the `payment_id` of the **first** request\n- two identical requests may arrive at the same moment. Therefore do not check first; **try the INSERT and handle the duplicate** (error 2627 or 2601) in CATCH. Other errors go on",
+     "starter": "CREATE OR ALTER PROCEDURE lab.pay\n    @request_key VARCHAR(40),\n    @order_id INT,\n    @amount DECIMAL(12,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "INSERT inside TRY, and in CATCH: `IF ERROR_NUMBER() NOT IN (2627, 2601) THROW;`",
+      "After that, the row exists in any case. Read its id with one SELECT."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.pay\n    @request_key VARCHAR(40),\n    @order_id INT,\n    @amount DECIMAL(12,2)\nAS\nBEGIN\n    SET NOCOUNT ON;\n\n    BEGIN TRY\n        INSERT INTO #payments (request_key, order_id, amount)\n        VALUES (@request_key, @order_id, @amount);\n    END TRY\n    BEGIN CATCH\n        IF ERROR_NUMBER() NOT IN (2627, 2601) THROW;\n    END CATCH;\n\n    SELECT payment_id\n    FROM #payments\n    WHERE request_key = @request_key;\nEND;",
+     "explain": "`IF NOT EXISTS (...) INSERT` has the same gap as the race for the last item: two sessions can both find nothing. The unique constraint is the only referee that is always right, so let it decide and treat the duplicate as a normal case. Payment providers such as Stripe use exactly this mechanism and call it an idempotency key.",
+     "pg": "`INSERT ... ON CONFLICT (request_key) DO NOTHING; SELECT payment_id ...`",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #answers (n INT IDENTITY(1,1) NOT NULL, payment_id INT NOT NULL);\nINSERT INTO #answers (payment_id) EXEC lab.pay 'key-A', 10, 500;\nINSERT INTO #answers (payment_id) EXEC lab.pay 'key-B', 11, 700;\nINSERT INTO #answers (payment_id) EXEC lab.pay 'key-A', 10, 500;\nSELECT 'answer ' + CAST(a.n AS VARCHAR(5)) AS what, p.request_key, CAST(p.amount AS DECIMAL(12,2)) AS amount FROM #answers AS a JOIN #payments AS p ON p.payment_id = a.payment_id\nUNION ALL SELECT 'rows in payments', CAST(COUNT(*) AS VARCHAR(10)), SUM(amount) FROM #payments\nORDER BY what;",
+      "setup": "CREATE TABLE #payments (payment_id INT IDENTITY(1,1) NOT NULL PRIMARY KEY, request_key VARCHAR(40) NOT NULL UNIQUE, order_id INT NOT NULL, amount DECIMAL(12,2) NOT NULL);",
+      "ordered": true,
+      "tx": "auto",
+      "rules": [
+       {
+        "re": "\\bNOT\\s+EXISTS\\b",
+        "need": false,
+        "msg": "It works for one user, but a check before the INSERT leaves a gap for parallel requests. Try the INSERT and handle the error."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d17-l02",
+     "type": "quiz",
+     "kind": "lab",
+     "lang": "sql",
+     "title": "Lab: readers that do not wait",
+     "topic": "snapshot isolation",
+     "minutes": 10,
+     "ticket": "Again two windows, A and B, in `DEForge`.\n\n**1. Prepare** (A):\n\n```\nALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;\nDROP TABLE IF EXISTS lab.kpi;\nCREATE TABLE lab.kpi (id INT NOT NULL PRIMARY KEY, amount INT NOT NULL);\nINSERT INTO lab.kpi (id, amount) VALUES (1, 100);\n```\n\n**2.** In this order:\n\n```\n-- B, step 1: a long report begins\nSET TRANSACTION ISOLATION LEVEL SNAPSHOT;\nBEGIN TRANSACTION;\nSELECT amount FROM lab.kpi WHERE id = 1;          -- R1\n\n-- A, step 2: somebody changes the value and commits\nUPDATE lab.kpi SET amount = 200 WHERE id = 1;     -- does it wait?\n\n-- B, step 3: the report reads again\nSELECT amount FROM lab.kpi WHERE id = 1;          -- R2\nCOMMIT;\nSELECT amount FROM lab.kpi WHERE id = 1;          -- R3\nSET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n```\n\n**3.** Clean up (A): `DROP TABLE lab.kpi;`",
+     "questions": [
+      {
+       "prompt": "Does the UPDATE in step 2 have to wait for B?",
+       "type": "choice",
+       "options": [
+        "No, it finishes at once",
+        "Yes, until B commits",
+        "It fails with an error"
+       ],
+       "answer": 0,
+       "explain": "With row versions, readers do not block writers and writers do not block readers."
+      },
+      {
+       "prompt": "What does R2 show?",
+       "type": "value",
+       "accept": [
+        "100"
+       ],
+       "explain": "The report sees the database as it was when its snapshot began. Both reads agree, so totals and details of a report fit together."
+      },
+      {
+       "prompt": "What does R3 show, after the COMMIT?",
+       "type": "value",
+       "accept": [
+        "200"
+       ],
+       "explain": "A new transaction sees the new state."
+      },
+      {
+       "prompt": "What is the price of row versioning?",
+       "type": "choice",
+       "options": [
+        "Old versions are kept in tempdb, which costs space and some write time",
+        "Reports become less accurate",
+        "Only one user can write at a time"
+       ],
+       "answer": 0,
+       "explain": "Usually a good deal. Azure SQL Database has it switched on by default, and PostgreSQL and Oracle always work this way."
+      }
+     ]
+    },
+    {
+     "id": "d17-s05",
+     "type": "sql",
+     "title": "Double bookings",
+     "topic": "overlapping intervals",
+     "brief": "Find bookings of the same room that overlap.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#bookings (booking_id, room, starts_at, ends_at)` contains collisions, because the app checked too late. Find all pairs of bookings of the **same room** that overlap. A booking that ends at 10:00 does not collide with one that starts at 10:00.\n\n- `room`\n- `first_id`, `second_id`: `first_id` is the smaller id\n- `overlap_minutes`\n- sorted by `room`, `first_id`, `second_id`",
+     "starter": "-- #bookings is ready",
+     "hints": [
+      "Self join on the room with `b.booking_id > a.booking_id`.",
+      "Overlap: `b.starts_at < a.ends_at AND b.ends_at > a.starts_at`.",
+      "From the later start to the earlier end."
+     ],
+     "solution": "SELECT a.room,\n       a.booking_id AS first_id,\n       b.booking_id AS second_id,\n       DATEDIFF(MINUTE,\n                CASE WHEN a.starts_at > b.starts_at THEN a.starts_at ELSE b.starts_at END,\n                CASE WHEN a.ends_at < b.ends_at THEN a.ends_at ELSE b.ends_at END) AS overlap_minutes\nFROM #bookings AS a\nJOIN #bookings AS b\n     ON b.room = a.room\n    AND b.booking_id > a.booking_id\n    AND b.starts_at < a.ends_at\n    AND b.ends_at > a.starts_at\nORDER BY a.room, first_id, second_id;",
+     "explain": "Two intervals overlap exactly when each one starts before the other one ends. This pair of conditions covers all four cases (left, right, inside, around); memorise it. The overlap runs from the later start to the earlier end. SQL Server 2022 offers `GREATEST` and `LEAST` for that.",
+     "pg": "PostgreSQL has range types: `tsrange(a.starts_at, a.ends_at) && tsrange(b.starts_at, b.ends_at)`, and an EXCLUDE constraint can forbid overlaps.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #bookings (booking_id INT NOT NULL PRIMARY KEY, room VARCHAR(10) NOT NULL, starts_at DATETIME2(0) NOT NULL, ends_at DATETIME2(0) NOT NULL);\nINSERT INTO #bookings (booking_id, room, starts_at, ends_at)\nVALUES (1, 'A', '2026-06-01T09:00:00', '2026-06-01T10:00:00'), (2, 'A', '2026-06-01T10:00:00', '2026-06-01T11:00:00'),\n       (3, 'A', '2026-06-01T09:30:00', '2026-06-01T10:15:00'), (4, 'B', '2026-06-01T09:00:00', '2026-06-01T12:00:00'),\n       (5, 'B', '2026-06-01T10:00:00', '2026-06-01T10:30:00'), (6, 'B', '2026-06-01T12:00:00', '2026-06-01T13:00:00'),\n       (7, 'C', '2026-06-01T08:00:00', '2026-06-01T09:00:00'), (8, 'A', '2026-06-02T09:00:00', '2026-06-02T10:00:00');"
+     }
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: doing things at once",
+   "cheat": "```\nimport asyncio\n\nasync def fetch(url): ...                              # a coroutine: runs only when awaited\nresult = await fetch(url)                              # one after the other\nresults = await asyncio.gather(*(fetch(u) for u in urls))    # all at once, results in the input order\n\nsem = asyncio.Semaphore(5)                             # at most 5 at the same time\nasync with sem:\n    await fetch(url)\n\nasync with asyncio.timeout(10): ...                    # TimeoutError after 10 seconds\nqueue = asyncio.Queue(maxsize=100)                     # producer and consumer at their own speed\nasyncio.run(main())                                    # start from normal code\n\nfrom concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor\nwith ThreadPoolExecutor(max_workers=8) as pool:\n    results = list(pool.map(download, urls))\n```\n\n| work | tool | why |\n|---|---|---|\n| waiting for network, database, disk | `asyncio` or threads | while one waits, others continue |\n| calculating | processes | the GIL lets only one thread run Python code at a time |\n| big tables | leave it to the database, pandas or Spark | they are parallel inside |\n\nIn the browser tasks, `run_async(...)` in the tests uses a **simulated clock**: `asyncio.sleep(10)` costs no real time, and the test can check how long your program would have taken.",
+   "tasks": [
+    {
+     "id": "d17-p01",
+     "type": "python",
+     "title": "All at once",
+     "topic": "asyncio.gather",
+     "brief": "Fetch many things concurrently.",
+     "minutes": 6,
+     "level": 2,
+     "drill": true,
+     "ticket": "`fetch(id)` is a coroutine function that waits for a slow server. Write the coroutine `fetch_all(ids, fetch)`:\n\n- it starts all requests **at the same time** and returns a dict `{id: result}` in the order of `ids`\n- if one request fails, its value in the dict is the **exception object**, and all other results still arrive\n- every id is requested only once, even if it appears twice\n\nThe tests run your coroutine on a simulated clock and check how long it takes.",
+     "starter": "import asyncio\n\n\nasync def fetch_all(ids, fetch):\n    pass",
+     "hints": [
+      "`await asyncio.gather(*coroutines, return_exceptions=True)`",
+      "`dict.fromkeys(ids)` removes duplicates and keeps the order.",
+      "`zip(unique, results)`"
+     ],
+     "tests": [
+      {
+       "name": "results",
+       "code": "import asyncio\nasync def fetch(i):\n    await asyncio.sleep(1); return i * 2\nexpect(run_async(fetch_all([3, 1, 2], fetch))[0], {3: 6, 1: 2, 2: 4}, 'fetch_all([3, 1, 2])')"
+      },
+      {
+       "name": "at the same time",
+       "code": "import asyncio\nasync def fetch(i):\n    await asyncio.sleep(i); return i\nexpect(run_async(fetch_all([1, 2, 3], fetch))[1], 3.0, 'seconds for waits of 1, 2 and 3 seconds')"
+      },
+      {
+       "name": "errors do not stop the others",
+       "code": "import asyncio\nasync def fetch(i):\n    await asyncio.sleep(1)\n    if i == 2: raise ConnectionError('down')\n    return i\nr = run_async(fetch_all([1, 2, 3], fetch))[0]\nexpect((r[1], type(r[2]).__name__, r[3]), (1, 'ConnectionError', 3), 'results')"
+      },
+      {
+       "name": "duplicates",
+       "code": "import asyncio\ncalls = []\nasync def fetch(i):\n    calls.append(i); return i\nexpect(run_async(fetch_all([5, 5, 6], fetch))[0], {5: 5, 6: 6}, 'fetch_all([5, 5, 6])')\nexpect(calls, [5, 6], 'requests')"
+      },
+      {
+       "name": "nothing to do",
+       "code": "async def fetch(i): return i\nexpect(run_async(fetch_all([], fetch))[0], {}, 'fetch_all([])')"
+      }
+     ],
+     "solution": "import asyncio\n\n\nasync def fetch_all(ids, fetch):\n    unique = list(dict.fromkeys(ids))\n    results = await asyncio.gather(*(fetch(i) for i in unique), return_exceptions=True)\n    return dict(zip(unique, results))",
+     "explain": "`gather` starts all coroutines and returns the results in the order of the arguments, no matter which one finishes first. With `return_exceptions=True`, errors come back as values. A hundred requests of one second each take one second instead of a hundred, all in a single thread, because the program only waits."
+    },
+    {
+     "id": "d17-p02",
+     "type": "python",
+     "kind": "fix",
+     "title": "One after the other by accident",
+     "topic": "await in a loop",
+     "brief": "Fix a coroutine that is not concurrent at all.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "`load_tables` should load all tables in parallel. It takes as long as all loads **together**. Fix it so that the total time is that of the slowest table. The result stays the same: the sum of all row counts.",
+     "starter": "import asyncio\n\n\nasync def load_tables(names, load):\n    total = 0\n    for name in names:\n        rows = await load(name)\n        total += rows\n    return total",
+     "hints": [
+      "When does the second load start?",
+      "Create all coroutines first, then wait for all of them together."
+     ],
+     "tests": [
+      {
+       "name": "sum",
+       "code": "import asyncio\nasync def load(name):\n    await asyncio.sleep(len(name)); return len(name)\nexpect(run_async(load_tables(['a', 'bb', 'ccc'], load))[0], 6, 'sum of the rows')"
+      },
+      {
+       "name": "time of the slowest",
+       "code": "import asyncio\nasync def load(name):\n    await asyncio.sleep(len(name)); return 1\nexpect(run_async(load_tables(['a', 'bb', 'ccc'], load))[1], 3.0, 'seconds for loads of 1, 2 and 3 seconds')"
+      },
+      {
+       "name": "errors are not hidden",
+       "code": "async def load(name): raise ValueError('bad table')\nexpect_raises(ValueError, lambda: run_async(load_tables(['a'], load)))"
+      },
+      {
+       "name": "no tables",
+       "code": "async def load(name): return 1\nexpect(run_async(load_tables([], load))[0], 0, 'sum without tables')"
+      }
+     ],
+     "solution": "import asyncio\n\n\nasync def load_tables(names, load):\n    counts = await asyncio.gather(*(load(name) for name in names))\n    return sum(counts)",
+     "explain": "`async` alone makes nothing faster. `await load(name)` means \"wait here until it is done\", so the loop is strictly sequential. Concurrency begins when several coroutines are started before the first one is awaited, with `gather`, `TaskGroup` or `create_task`."
+    },
+    {
+     "id": "d17-p03",
+     "type": "python",
+     "title": "At most three at a time",
+     "topic": "asyncio.Semaphore",
+     "brief": "Limit the number of parallel requests.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "The API of a partner allows only a few parallel requests. Write the coroutine `fetch_limited(items, fetch, limit)`:\n\n- returns the list of results in the order of `items`\n- at most `limit` calls of `fetch` run at any moment\n- as soon as one finishes, the next one starts. Do not work in fixed blocks, where everybody waits for the slowest\n- an exception of `fetch` goes through to the caller",
+     "starter": "import asyncio\n\n\nasync def fetch_limited(items, fetch, limit):\n    pass",
+     "hints": [
+      "Create one `asyncio.Semaphore(limit)` and use it in an inner coroutine.",
+      "`async with semaphore: return await fetch(item)`",
+      "`gather` keeps the order."
+     ],
+     "tests": [
+      {
+       "name": "order of the results",
+       "code": "import asyncio\nasync def fetch(x):\n    await asyncio.sleep(5 - x); return x * 10\nexpect(run_async(fetch_limited([1, 2, 3, 4], fetch, 2))[0], [10, 20, 30, 40], 'results')"
+      },
+      {
+       "name": "never more than the limit",
+       "code": "import asyncio\nrunning, peak = 0, 0\nasync def fetch(x):\n    global running, peak\n    running += 1; peak = max(peak, running)\n    await asyncio.sleep(1); running -= 1\nexpect(run_async(fetch_limited(range(10), fetch, 3))[1], 4.0, 'seconds for 10 requests with limit 3')\nexpect(peak, 3, 'highest number of parallel requests')"
+      },
+      {
+       "name": "no fixed blocks",
+       "code": "import asyncio\nasync def fetch(x): await asyncio.sleep(x)\nexpect(run_async(fetch_limited([4, 1, 1, 1, 1], fetch, 2))[1], 4.0, 'seconds')"
+      },
+      {
+       "name": "exceptions",
+       "code": "async def fetch(x): raise KeyError(x)\nexpect_raises(KeyError, lambda: run_async(fetch_limited([1], fetch, 1)))"
+      }
+     ],
+     "solution": "import asyncio\n\n\nasync def fetch_limited(items, fetch, limit):\n    semaphore = asyncio.Semaphore(limit)\n\n    async def one(item):\n        async with semaphore:\n            return await fetch(item)\n\n    return await asyncio.gather(*(one(item) for item in items))",
+     "explain": "A semaphore is a counter of free places. All tasks are created at once, but each one has to take a place before it may talk to the server. This is polite to the partner and protects you from \"429 Too Many Requests\". With threads, `ThreadPoolExecutor(max_workers=limit)` has the same effect."
+    },
+    {
+     "id": "d17-p04",
+     "type": "python",
+     "title": "Wait a little longer each time",
+     "topic": "exponential backoff, timeouts",
+     "brief": "Retry an unreliable request properly.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write the coroutine `fetch_retry(fetch, attempts=4, base=1.0, timeout=10.0)`. `fetch` is a coroutine function without parameters.\n\n- call `fetch()`; if it needs longer than `timeout` seconds, it is cancelled and counts as failed\n- retry after `ConnectionError` and `TimeoutError`; other exceptions go straight through\n- wait before the second attempt `base` seconds, before the third `2 * base`, then `4 * base` and so on\n- at most `attempts` calls; after the last one, the exception goes through, without waiting again",
+     "starter": "import asyncio\n\n\nasync def fetch_retry(fetch, attempts=4, base=1.0, timeout=10.0):\n    pass",
+     "hints": [
+      "`async with asyncio.timeout(timeout): return await fetch()` raises `TimeoutError`.",
+      "The pause before the next attempt is `base * 2 ** attempt`, counting from 0.",
+      "On the last attempt, a bare `raise`."
+     ],
+     "tests": [
+      {
+       "name": "works at once",
+       "code": "async def f(): return 'ok'\nexpect(run_async(fetch_retry(f)), ('ok', 0.0), '(result, seconds)')"
+      },
+      {
+       "name": "waits 1 and 2 seconds",
+       "code": "calls = []\nasync def f():\n    calls.append(1)\n    if len(calls) < 3: raise ConnectionError('down')\n    return 'ok'\nexpect(run_async(fetch_retry(f)), ('ok', 3.0), '(result, seconds)')"
+      },
+      {
+       "name": "gives up without a last wait",
+       "code": "import asyncio\nasync def f(): raise ConnectionError('down')\nasync def measure():\n    try: await fetch_retry(f, attempts=3, base=2)\n    except ConnectionError: return asyncio.get_running_loop().time()\nexpect(run_async(measure())[0], 6, 'seconds until it gives up (waits of 2 and 4)')"
+      },
+      {
+       "name": "timeouts are retried",
+       "code": "import asyncio\ncalls = []\nasync def f():\n    calls.append(1)\n    if len(calls) == 1: await asyncio.sleep(100)\n    return 'ok'\nexpect(run_async(fetch_retry(f, timeout=5)), ('ok', 6.0), '(result, seconds): 5 seconds timeout + 1 second pause')"
+      },
+      {
+       "name": "other errors go straight through",
+       "code": "calls = []\nasync def f():\n    calls.append(1); raise ValueError('bug')\nexpect_raises(ValueError, lambda: run_async(fetch_retry(f)))\nexpect(len(calls), 1, 'calls')"
+      }
+     ],
+     "solution": "import asyncio\n\n\nasync def fetch_retry(fetch, attempts=4, base=1.0, timeout=10.0):\n    for attempt in range(attempts):\n        try:\n            async with asyncio.timeout(timeout):\n                return await fetch()\n        except (ConnectionError, TimeoutError):\n            if attempt == attempts - 1:\n                raise\n        await asyncio.sleep(base * 2 ** attempt)",
+     "explain": "Growing pauses give a struggling server time to recover; a fixed short pause from a thousand clients would finish it off. In production, add a random part (*jitter*), so that not all clients return in the same second, and an upper limit for the pause. Retry only what can heal by itself: a wrong password will not become right."
+    },
+    {
+     "id": "d17-p05",
+     "type": "python",
+     "title": "Divide the work",
+     "topic": "partitioning for parallel processing",
+     "brief": "Split a key range into even parts.",
+     "minutes": 6,
+     "level": 2,
+     "ticket": "Eight workers copy a table in parallel, each with its own id range. Write `split_range(first, last, parts)` that divides the ids from `first` to `last` (both included) into at most `parts` ranges:\n\n- a list of tuples `(from, to)`, both included, without gaps or overlaps, in order\n- the sizes differ by at most 1; the larger ranges come first\n- fewer ids than parts: only as many ranges as there are ids; `first > last`: an empty list\n- `parts` below 1 raises `ValueError`",
+     "starter": "def split_range(first, last, parts):\n    pass",
+     "hints": [
+      "`divmod(count, parts)` returns the base size and the remainder.",
+      "The first `remainder` ranges are one longer.",
+      "`True` counts as 1 in arithmetic."
+     ],
+     "tests": [
+      {
+       "name": "even",
+       "code": "expect(split_range(1, 9, 3), [(1, 3), (4, 6), (7, 9)], 'split_range(1, 9, 3)')"
+      },
+      {
+       "name": "uneven: larger ones first",
+       "code": "expect(split_range(1, 10, 4), [(1, 3), (4, 6), (7, 8), (9, 10)], 'split_range(1, 10, 4)')"
+      },
+      {
+       "name": "fewer ids than parts",
+       "code": "expect(split_range(5, 6, 8), [(5, 5), (6, 6)], 'split_range(5, 6, 8)')"
+      },
+      {
+       "name": "empty and invalid",
+       "code": "expect(split_range(5, 4, 3), [], 'split_range(5, 4, 3)')\nexpect_raises(ValueError, lambda: split_range(1, 5, 0))"
+      },
+      {
+       "name": "complete coverage",
+       "code": "r = split_range(100, 1234, 7)\nexpect(sum(b - a + 1 for a, b in r), 1135, 'number of ids')\nexpect(all(r[i][1] + 1 == r[i + 1][0] for i in range(len(r) - 1)), True, 'no gaps')"
+      }
+     ],
+     "solution": "def split_range(first, last, parts):\n    if parts < 1:\n        raise ValueError(\"parts must be at least 1\")\n    size, extra = divmod(max(0, last - first + 1), parts)\n    ranges = []\n    start = first\n    for index in range(parts):\n        length = size + (index < extra)\n        if length == 0:\n            break\n        ranges.append((start, start + length - 1))\n        start += length\n    return ranges",
+     "explain": "`divmod` gives the base size and the rest; the first `extra` parts get one more. Each worker then runs `SELECT ... WHERE id BETWEEN ? AND ?`. Spark reads databases in exactly this way (`lowerBound`, `upperBound`, `numPartitions`). Even ranges are only fair if the ids are evenly used; otherwise one worker does all the work, which is called *skew*."
+    },
+    {
+     "id": "d17-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "Threads, processes, async",
+     "topic": "GIL, choosing the right tool",
+     "minutes": 4,
+     "ticket": "Choose the right tool. These four questions cover most of what interviewers ask about concurrency in Python.",
+     "questions": [
+      {
+       "prompt": "You download 500 small files from an API. What helps most?",
+       "type": "choice",
+       "options": [
+        "asyncio or a thread pool",
+        "A process pool",
+        "Nothing, Python has the GIL"
+       ],
+       "answer": 0,
+       "explain": "The program mostly waits for the network. While waiting, the GIL is released, so threads and async both work well."
+      },
+      {
+       "prompt": "You calculate a complex checksum in pure Python for 8 million rows on an 8-core machine. What helps?",
+       "type": "choice",
+       "options": [
+        "A process pool",
+        "Threads",
+        "asyncio"
+       ],
+       "answer": 0,
+       "explain": "Pure calculation holds the GIL, so threads take turns. Eight processes have eight interpreters. The free-threaded builds of Python will change this, but they are not the default yet."
+      },
+      {
+       "prompt": "Inside a coroutine somebody calls `time.sleep(5)`. What happens?",
+       "type": "choice",
+       "options": [
+        "The whole event loop stands still for 5 seconds",
+        "Only this coroutine waits",
+        "A TypeError"
+       ],
+       "answer": 0,
+       "explain": "All coroutines share one thread. Blocking calls stop everybody; use `await asyncio.sleep(5)`, or `asyncio.to_thread(...)` for blocking functions."
+      },
+      {
+       "prompt": "Two threads run `counter += 1` a million times each. Which result is safe to expect?",
+       "type": "choice",
+       "options": [
+        "Without a lock, none: updates may get lost",
+        "Exactly 2,000,000",
+        "Exactly 1,000,000"
+       ],
+       "answer": 0,
+       "explain": "`+=` is read, add, write: the same lost update as in the stock table. Use a `Lock`, or give each thread its own counter and add them up at the end."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d17-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is a deadlock, and how do you deal with it?",
+       "a": "Two transactions each hold a lock that the other one needs, so both would wait forever. SQL Server detects the circle within seconds, rolls one of them back with error 1205 and lets the other continue.\n\nPrevention: access tables and rows in the same order everywhere, keep transactions short, and use indexes so that fewer rows get locked. Because it can still happen, the application retries the whole transaction after a short pause.",
+       "topic": "concurrency"
+      },
+      {
+       "q": "How do you make sure that a repeated request does not create a second payment?",
+       "a": "The client sends a unique key with each request. The key has a unique constraint in the table. The server tries to insert; if the constraint reports a duplicate, it returns the result of the first request.\n\nChecking first with SELECT is not enough, because two parallel requests can both find nothing. The database constraint is the only safe referee.",
+       "topic": "concurrency"
+      },
+      {
+       "q": "When do you use threads, processes or asyncio in Python?",
+       "a": "If the program waits for network, disk or a database: `asyncio` for many connections, or a thread pool, which works with ordinary blocking libraries such as pyodbc. If the program calculates: processes, because the GIL lets only one thread execute Python code at a time.\n\nAnd I always limit the number of parallel operations, with a semaphore or the pool size, so that I do not overload the other side.",
+       "topic": "python"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d17-b01",
+     "type": "sql",
+     "title": "Reserve a whole order",
+     "topic": "multi-row atomic update, consistent lock order",
+     "brief": "All lines of an order or none.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "`#stock (product_id, qty)` holds the stock. `#order_lines (order_id, product_id, qty)` holds the lines of new orders; the same product can appear in **several lines of one order**. `#reservations (order_id, product_id, qty)` is empty.\n\nCreate **`lab.reserve_order`** with `@order_id INT`:\n\n- in one transaction, reduce the stock for **all** products of the order and write one reservation per product (quantities added up)\n- if any product does not have enough stock, change **nothing** and `THROW 50001, 'not enough stock', 1`\n- unknown order (no lines): `THROW 50002, 'unknown order', 1`\n- reduce the stock with a **single** set-based UPDATE that contains the condition `qty >= needed`, and compare the number of changed rows with the number of products",
+     "starter": "CREATE OR ALTER PROCEDURE lab.reserve_order\n    @order_id INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "Step 1: a temp table with one row per product and the summed quantity.",
+      "Step 2: one UPDATE with a join and `WHERE s.qty >= n.qty`.",
+      "Step 3: fewer changed rows than products means: roll back and THROW."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.reserve_order\n    @order_id INT\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SET XACT_ABORT ON;\n\n    BEGIN TRY\n        SELECT product_id, SUM(qty) AS qty\n        INTO #need\n        FROM #order_lines\n        WHERE order_id = @order_id\n        GROUP BY product_id;\n\n        DECLARE @products INT = @@ROWCOUNT;\n\n        IF @products = 0\n            THROW 50002, 'unknown order', 1;\n\n        BEGIN TRANSACTION;\n\n        UPDATE s\n        SET s.qty = s.qty - n.qty\n        FROM #stock AS s\n        JOIN #need AS n ON n.product_id = s.product_id\n        WHERE s.qty >= n.qty;\n\n        IF @@ROWCOUNT < @products\n            THROW 50001, 'not enough stock', 1;\n\n        INSERT INTO #reservations (order_id, product_id, qty)\n        SELECT @order_id, product_id, qty\n        FROM #need;\n\n        COMMIT TRANSACTION;\n    END TRY\n    BEGIN CATCH\n        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n        THROW;\n    END CATCH;\nEND;",
+     "explain": "Aggregate the needs first, because an UPDATE from two lines of the same product would subtract only one of them (day 8). The number of updated rows tells whether every product was available; if not, the ROLLBACK returns what was already taken. A loop over the lines, one UPDATE each, in the random order of the basket, would invite deadlocks between two orders.",
+     "pg": "The same logic in PL/pgSQL; an exception undoes the block automatically.",
+     "check": {
+      "kind": "state",
+      "verify": "CREATE TABLE #log (step INT NOT NULL, error_no INT NULL);\nBEGIN TRY EXEC lab.reserve_order 1; INSERT INTO #log VALUES (1, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (1, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.reserve_order 2; INSERT INTO #log VALUES (2, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (2, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.reserve_order 3; INSERT INTO #log VALUES (3, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (3, ERROR_NUMBER()); END CATCH;\nBEGIN TRY EXEC lab.reserve_order 77; INSERT INTO #log VALUES (4, NULL); END TRY BEGIN CATCH INSERT INTO #log VALUES (4, ERROR_NUMBER()); END CATCH;\nSELECT 'call' AS what, step AS a, 0 AS b, ISNULL(error_no, 0) AS n FROM #log\nUNION ALL SELECT 'stock', product_id, 0, qty FROM #stock\nUNION ALL SELECT 'reservation', order_id, product_id, qty FROM #reservations\nUNION ALL SELECT 'open transactions', 0, 0, @@TRANCOUNT\nORDER BY what, a, b;",
+      "setup": "CREATE TABLE #stock (product_id INT NOT NULL PRIMARY KEY, qty INT NOT NULL);\nINSERT INTO #stock (product_id, qty) VALUES (10, 5), (20, 3), (30, 1);\nCREATE TABLE #order_lines (order_id INT NOT NULL, product_id INT NOT NULL, qty INT NOT NULL);\nINSERT INTO #order_lines (order_id, product_id, qty) VALUES (1, 10, 1), (1, 20, 1), (1, 10, 1), (2, 10, 2), (2, 30, 2), (3, 20, 2), (3, 30, 1);\nCREATE TABLE #reservations (order_id INT NOT NULL, product_id INT NOT NULL, qty INT NOT NULL, PRIMARY KEY (order_id, product_id));",
+      "ordered": true,
+      "tx": "auto"
+     }
+    },
+    {
+     "id": "d17-b02",
+     "type": "python",
+     "title": "Producer, workers, results",
+     "topic": "asyncio.Queue, clean shutdown",
+     "brief": "A small concurrent pipeline.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "Write the coroutine `run_pipeline(source, process, workers, buffer=10)`:\n\n- `source` is an **async generator** that delivers items (slowly, or very fast)\n- a queue with room for at most `buffer` items stands between the source and the workers, so that a fast source cannot fill the memory\n- `workers` tasks take items from the queue and call `await process(item)`\n- an exception in `process` must not stop the pipeline; it is counted as a failure\n- when the source is finished and all items are processed, everything shuts down cleanly\n\nReturn a dict: `{\"ok\": [results sorted], \"failed\": [(item, \"ErrorType: text\"), ...] sorted by item, \"max_buffered\": n}`, where `max_buffered` is the largest queue size seen right after an item was put in.",
+     "starter": "import asyncio\n\n\nasync def run_pipeline(source, process, workers, buffer=10):\n    pass",
+     "hints": [
+      "One producer coroutine and `workers` worker coroutines, all started with `gather`.",
+      "`asyncio.Queue(maxsize=buffer)`: `put` waits while the queue is full.",
+      "After the last item, put one stop marker per worker into the queue. Use a unique `object()` and compare with `is`."
+     ],
+     "tests": [
+      {
+       "name": "all items are processed",
+       "code": "import asyncio\nasync def src():\n    for i in range(7): yield i\nasync def proc(x):\n    await asyncio.sleep(1); return x * x\nr, t = run_async(run_pipeline(src(), proc, 3))\nexpect((r['ok'], r['failed']), ([0, 1, 4, 9, 16, 25, 36], []), '(ok, failed)')\nexpect(t, 3.0, 'seconds for 7 items of 1 second with 3 workers')"
+      },
+      {
+       "name": "failures are collected",
+       "code": "import asyncio\nasync def src():\n    for i in (3, 1, 2): yield i\nasync def proc(x):\n    if x != 2: raise ValueError('no ' + str(x))\n    return x\nr, _ = run_async(run_pipeline(src(), proc, 2))\nexpect((r['ok'], r['failed']), ([2], [(1, 'ValueError: no 1'), (3, 'ValueError: no 3')]), '(ok, failed)')"
+      },
+      {
+       "name": "the buffer is limited",
+       "code": "import asyncio\nmade = []\nasync def src():\n    for i in range(50):\n        made.append(i); yield i\nseen = []\nasync def proc(x):\n    seen.append(len(made)); await asyncio.sleep(1); return x\nr, _ = run_async(run_pipeline(src(), proc, 2, buffer=5))\nexpect(len(r['ok']), 50, 'processed items')\nexpect_true(r['max_buffered'] <= 5, 'max_buffered is ' + str(r['max_buffered']))\nexpect_true(seen[1] <= 10, 'the source ran far ahead of the workers: ' + str(seen[1]) + ' items were already produced')"
+      },
+      {
+       "name": "slow source",
+       "code": "import asyncio\nasync def src():\n    for i in range(3):\n        await asyncio.sleep(5); yield i\nasync def proc(x): return x\nr, t = run_async(run_pipeline(src(), proc, 4))\nexpect((r['ok'], t), ([0, 1, 2], 15.0), '(ok, seconds)')"
+      },
+      {
+       "name": "empty source, nothing left running",
+       "code": "import asyncio\nasync def src():\n    return\n    yield\nasync def proc(x): return x\nasync def check():\n    r = await run_pipeline(src(), proc, 3)\n    return r, len(asyncio.all_tasks())\nexpect(run_async(check())[0], ({'ok': [], 'failed': [], 'max_buffered': 0}, 1), '(result, running tasks)')"
+      }
+     ],
+     "solution": "import asyncio\n\n\nasync def run_pipeline(source, process, workers, buffer=10):\n    queue = asyncio.Queue(maxsize=buffer)\n    ok, failed = [], []\n    max_buffered = 0\n    stop = object()\n\n    async def produce():\n        nonlocal max_buffered\n        async for item in source:\n            await queue.put(item)\n            max_buffered = max(max_buffered, queue.qsize())\n        for _ in range(workers):\n            await queue.put(stop)\n\n    async def work():\n        while (item := await queue.get()) is not stop:\n            try:\n                ok.append(await process(item))\n            except Exception as error:\n                failed.append((item, f\"{type(error).__name__}: {error}\"))\n\n    await asyncio.gather(produce(), *(work() for _ in range(workers)))\n    return {\"ok\": sorted(ok), \"failed\": sorted(failed, key=lambda f: f[0]), \"max_buffered\": max_buffered}",
+     "explain": "`await queue.put(...)` pauses the producer while the queue is full: *back-pressure*. One stop marker per worker ends all of them after the last real item. Kafka consumers, Spark Streaming and message queues follow the same pattern on a larger scale: a producer, a buffer, a group of consumers."
+    }
+   ]
+  }
+ ]
+}

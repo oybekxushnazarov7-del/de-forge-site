@@ -21,7 +21,7 @@
      "action": "seed",
      "title": "Build the practice database",
      "minutes": 5,
-     "ticket": "Every SQL task uses the same database: **DEForge**. It models Lochin Group, a fictional Uzbek super-app with a marketplace, a payments wallet and an HR system.\n\n- 13 tables, about 48,000 rows\n- realistic mess included: missing e-mails, cancelled orders without payments, wallets whose balance does not add up\n\nPress the button on the right. You can rebuild the database at any time from System check; your solutions are never stored inside it."
+     "ticket": "Every SQL task uses the same database: **DEForge**. It models Lochin Group, a fictional Uzbek super-app with a marketplace, a payments wallet and an HR system.\n\n- 17 tables: about 51,000 rows of business data, a raw staging area and an event log with 200,000 rows\n- realistic mess included: missing e-mails, cancelled orders without payments, wallets whose balance does not add up\n\nPress the button on the right. You can rebuild the database at any time from System check; your solutions are never stored inside it."
     },
     {
      "id": "d00-a03",

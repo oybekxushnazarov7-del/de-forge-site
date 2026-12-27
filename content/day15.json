@@ -1,0 +1,548 @@
+{
+ "id": "d15",
+ "title": "Advanced querying",
+ "intro": "Week three, the middle level. The questions become less \"can you write it\" and more \"which way is best, and why\". Today: APPLY, subtotals, JSON, and Python for data that does not fit into memory.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: APPLY, ROLLUP, JSON",
+   "cheat": "```\n-- APPLY: run the right side once for every row on the left\nSELECT c.customer_id, x.order_id\nFROM core.customers AS c\nCROSS APPLY (SELECT TOP (3) order_id FROM market.orders AS o\n             WHERE o.customer_id = c.customer_id ORDER BY order_date DESC) AS x;   -- OUTER APPLY keeps customers without orders\n\n-- columns to rows\nCROSS APPLY (VALUES ('orders', t.orders), ('returns', t.returned)) AS v (metric, amount)\n\n-- several GROUP BYs in one query\nGROUP BY ROLLUP (macro_zone, region_name)            -- detail, subtotal per zone, grand total\nGROUP BY GROUPING SETS ((a, b), (a), ())             -- exactly these combinations\nGROUPING(region_name)                                -- 1 when the NULL means \"all\"\n\n-- JSON\nSELECT j.id, j.city\nFROM #raw AS r\nCROSS APPLY OPENJSON(r.body, '$.customers')\n     WITH (id INT '$.id', city NVARCHAR(50) '$.address.city', tags NVARCHAR(MAX) '$.tags' AS JSON) AS j;\nJSON_VALUE(body, '$.user.name')    JSON_QUERY(body, '$.items')    ISJSON(body)\n```\n\n- `APPLY` is the tool for top N per group with an index, for table functions, and for reusing a calculation: `CROSS APPLY (SELECT qty * price AS total) AS t`.\n- Forward fill: a running `COUNT(value)` stays the same while the value is NULL. Use it as a group number and take the `MAX(value)` of the group.",
+   "tasks": [
+    {
+     "id": "d15-s01",
+     "type": "sql",
+     "title": "The last three orders",
+     "topic": "CROSS APPLY with TOP",
+     "brief": "Latest three orders per customer with APPLY.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Solve a \"top N per group\" question without `ROW_NUMBER`. For all customers of region **13**, return their **three most recent orders** (`order_date`, then `order_id`, newest first):\n\n- `customer_id`, `last_name`\n- `order_id`, `order_date`, `status`\n- sorted by `customer_id`, then `order_date` and `order_id`, both descending\n\nCustomers without orders do not appear. Use `CROSS APPLY`.",
+     "starter": "-- Your query",
+     "hints": [
+      "The subquery contains its own `TOP (3)` and `ORDER BY`.",
+      "Link it with `WHERE o.customer_id = c.customer_id`."
+     ],
+     "solution": "SELECT c.customer_id, c.last_name, x.order_id, x.order_date, x.status\nFROM core.customers AS c\nCROSS APPLY (SELECT TOP (3) o.order_id, o.order_date, o.status\n             FROM market.orders AS o\n             WHERE o.customer_id = c.customer_id\n             ORDER BY o.order_date DESC, o.order_id DESC) AS x\nWHERE c.region_id = 13\nORDER BY c.customer_id, x.order_date DESC, x.order_id DESC;",
+     "explain": "`APPLY` runs the subquery for every customer, and the subquery may refer to the outer row, which a normal derived table cannot. With an index on `(customer_id, order_date DESC)`, the server makes one short seek per customer. `ROW_NUMBER` has to read and number **all** orders first. For few customers with many orders, APPLY wins; for all customers, the window function usually does.",
+     "pg": "`CROSS JOIN LATERAL (SELECT ... LIMIT 3) x`",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "rules": [
+       {
+        "re": "\\bAPPLY\\b",
+        "need": true,
+        "msg": "The result is right. Now solve it with CROSS APPLY."
+       },
+       {
+        "re": "\\bROW_NUMBER\\b",
+        "need": false,
+        "msg": "Solve it without ROW_NUMBER this time."
+       }
+      ]
+     }
+    },
+    {
+     "id": "d15-s02",
+     "type": "sql",
+     "title": "Wide to long",
+     "topic": "CROSS APPLY (VALUES ...)",
+     "brief": "Turn columns into rows.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "The dashboard tool wants one row per number. For each **macro zone** (of the customer's region), calculate three metrics and return them as rows:\n\n- `macro_zone`\n- `metric`: `customers` (number of customers), `active` (customers with `is_active = 1`), `with_email` (customers with an e-mail)\n- `amount`\n- sorted by `macro_zone`, then `metric`\n\nCalculate the three numbers **once** per zone, then unpivot them.",
+     "starter": "-- Your query",
+     "hints": [
+      "One CTE with one row per zone and three columns.",
+      "`CROSS APPLY (VALUES ('customers', z.customers), (...)) AS v (metric, amount)`"
+     ],
+     "solution": "WITH z AS (\n    SELECT r.macro_zone,\n           COUNT(*) AS customers,\n           SUM(CASE WHEN c.is_active = 1 THEN 1 ELSE 0 END) AS active,\n           COUNT(c.email) AS with_email\n    FROM core.customers AS c\n    JOIN core.regions AS r ON r.region_id = c.region_id\n    GROUP BY r.macro_zone\n)\nSELECT z.macro_zone, v.metric, v.amount\nFROM z\nCROSS APPLY (VALUES ('customers', z.customers),\n                    ('active', z.active),\n                    ('with_email', z.with_email)) AS v (metric, amount)\nORDER BY z.macro_zone, v.metric;",
+     "explain": "`VALUES` builds a little table from the columns of the current row. Three `UNION ALL` queries would calculate everything three times. T-SQL also has `UNPIVOT`, but it drops NULLs and is harder to read.",
+     "pg": "`CROSS JOIN LATERAL (VALUES (...)) AS v (metric, amount)`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d15-s03",
+     "type": "sql",
+     "title": "Subtotals like in Excel",
+     "topic": "ROLLUP, GROUPING",
+     "brief": "Regions, zone subtotals and a grand total in one query.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "Finance wants orders and delivery fees of **2026** per region **with subtotals**:\n\n- `macro_zone`: name of the zone, `ALL ZONES` in the grand total\n- `region_name`: name of the delivery region, `ALL REGIONS` in the rows with a subtotal and the grand total\n- `orders`\n- `delivery_fees`: sum of `delivery_fee`\n- sorted by zone name; inside a zone the regions by name, then the subtotal; the grand total comes last\n\nUse one `GROUP BY` with `ROLLUP` and `GROUPING()` for labels and sorting.",
+     "starter": "-- Your query",
+     "hints": [
+      "`GROUP BY ROLLUP (r.macro_zone, r.region_name)`",
+      "`GROUPING(x) = 1` marks the rows where x was rolled up.",
+      "The same function sorts subtotals behind their details."
+     ],
+     "solution": "SELECT CASE WHEN GROUPING(r.macro_zone) = 1 THEN 'ALL ZONES' ELSE r.macro_zone END AS macro_zone,\n       CASE WHEN GROUPING(r.region_name) = 1 THEN 'ALL REGIONS' ELSE r.region_name END AS region_name,\n       COUNT(*) AS orders,\n       SUM(o.delivery_fee) AS delivery_fees\nFROM market.orders AS o\nJOIN core.regions AS r ON r.region_id = o.delivery_region_id\nWHERE o.order_date >= '20260101'\nGROUP BY ROLLUP (r.macro_zone, r.region_name)\nORDER BY GROUPING(r.macro_zone), r.macro_zone, GROUPING(r.region_name), r.region_name;",
+     "explain": "`ROLLUP (a, b)` calculates the groups (a, b), (a) and () in one pass over the data. In subtotal rows the column is NULL, and `GROUPING()` tells such a NULL from a real missing value. `CUBE` gives all combinations, `GROUPING SETS` exactly the ones you list.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d15-s04",
+     "type": "sql",
+     "title": "Orders from an API",
+     "topic": "OPENJSON, nested arrays",
+     "brief": "Read nested JSON into rows.",
+     "minutes": 11,
+     "level": 3,
+     "drill": true,
+     "ticket": "A partner sends orders as JSON. `#payloads (payload_id, received_at, body)` holds the raw texts. One of them:\n\n```\n{\"order\": {\"id\": 9001, \"customer\": {\"id\": 17, \"city\": \"Tashkent\"}, \"promo\": \"SUMMER\"},\n \"items\": [{\"sku\": \"KTL-17\", \"qty\": 1, \"price\": 189000}, {\"sku\": \"TEA-GR\", \"qty\": 3, \"price\": 24500}]}\n```\n\nReturn one row per **item**, only from payloads with **valid** JSON:\n\n- `order_id`, `customer_id`, `city`\n- `promo`: NULL when it is missing\n- `sku`, `qty`, `price` (`DECIMAL(12,2)`)\n- sorted by `order_id`, then `sku`\n\nOne payload is cut off in the middle. It must not break the query.",
+     "starter": "-- #payloads (payload_id, received_at, body) is ready",
+     "hints": [
+      "`JSON_VALUE(body, '$.order.customer.city')`",
+      "`CROSS APPLY OPENJSON(body, '$.items') WITH (sku VARCHAR(20) '$.sku', ...)`",
+      "Make invalid texts NULL first: `CASE WHEN ISJSON(body) = 1 THEN body END`."
+     ],
+     "solution": "WITH valid AS (\n    SELECT payload_id, CASE WHEN ISJSON(body) = 1 THEN body END AS body\n    FROM #payloads\n)\nSELECT CAST(JSON_VALUE(v.body, '$.order.id') AS INT) AS order_id,\n       CAST(JSON_VALUE(v.body, '$.order.customer.id') AS INT) AS customer_id,\n       JSON_VALUE(v.body, '$.order.customer.city') AS city,\n       JSON_VALUE(v.body, '$.order.promo') AS promo,\n       i.sku, i.qty, i.price\nFROM valid AS v\nCROSS APPLY OPENJSON(v.body, '$.items')\n     WITH (sku VARCHAR(20) '$.sku', qty INT '$.qty', price DECIMAL(12,2) '$.price') AS i\nWHERE v.body IS NOT NULL\nORDER BY order_id, i.sku;",
+     "explain": "`JSON_VALUE` picks single values, `OPENJSON ... WITH` turns an array into rows with typed columns. The `CASE WHEN ISJSON(body) = 1 THEN body END` is on purpose: a plain `WHERE ISJSON(body) = 1` does not guarantee that the filter is applied before `OPENJSON` reads the text. Keep the raw payload in staging; when the partner changes the format, you can read it again.",
+     "pg": "`body::jsonb -> 'order' ->> 'id'` and `jsonb_to_recordset(body::jsonb -> 'items') AS i(sku text, qty int, price numeric)`",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #payloads (payload_id INT NOT NULL PRIMARY KEY, received_at DATETIME2(0) NOT NULL, body NVARCHAR(MAX) NOT NULL);\nINSERT INTO #payloads (payload_id, received_at, body)\nVALUES (1, '2026-06-01T08:00:00', N'{\"order\":{\"id\":9001,\"customer\":{\"id\":17,\"city\":\"Tashkent\"},\"promo\":\"SUMMER\"},\"items\":[{\"sku\":\"KTL-17\",\"qty\":1,\"price\":189000},{\"sku\":\"TEA-GR\",\"qty\":3,\"price\":24500}]}'),\n       (2, '2026-06-01T08:05:00', N'{\"order\":{\"id\":9002,\"customer\":{\"id\":23,\"city\":\"Bukhara\"}},\"items\":[{\"sku\":\"PHN-A3\",\"qty\":1,\"price\":3150000}]}'),\n       (3, '2026-06-01T08:06:00', N'{\"order\":{\"id\":9003,\"customer\":{\"id\":17,\"city\":\"Tashkent\"}},\"items\":[{\"sku\":\"TEA-GR\",\"qty\":10,\"price\":23000},{\"sku\":\"LMP-02\",\"qty\":2,\"price\":96000},{\"sku\":\"KTL-17\",\"qty\":1,\"price\":189000}]}'),\n       (4, '2026-06-01T08:09:00', N'{\"order\":{\"id\":9004,\"customer\":{\"id\":31'),\n       (5, '2026-06-01T08:11:00', N'{\"order\":{\"id\":9005,\"customer\":{\"id\":40,\"city\":\"Nukus\"}},\"items\":[]}');"
+     }
+    },
+    {
+     "id": "d15-s05",
+     "type": "sql",
+     "title": "Weekend rates",
+     "topic": "forward fill with a running COUNT",
+     "brief": "Fill gaps with the last known value.",
+     "minutes": 10,
+     "level": 3,
+     "drill": true,
+     "ticket": "`#rates (rate_date, usd)` has exchange rates for working days only; on other days `usd` is NULL. All days from 1 to 20 June 2026 exist as rows.\n\nFor each day return the rate that is valid: the last known one.\n\n- `rate_date`\n- `usd`: as stored\n- `usd_filled`: the last known rate up to this day (NULL if there is none yet)\n- sorted by `rate_date`",
+     "starter": "-- #rates (rate_date, usd) is ready",
+     "hints": [
+      "What does a running `COUNT(usd)` do on days without a rate?",
+      "Use it as a group number; each group contains exactly one known rate.",
+      "`MAX(usd) OVER (PARTITION BY grp)`"
+     ],
+     "solution": "WITH g AS (\n    SELECT rate_date, usd,\n           COUNT(usd) OVER (ORDER BY rate_date\n                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS grp\n    FROM #rates\n)\nSELECT rate_date,\n       usd,\n       MAX(usd) OVER (PARTITION BY grp) AS usd_filled\nFROM g\nORDER BY rate_date;",
+     "explain": "`COUNT(usd)` counts only known rates, so it grows on working days and stands still on weekends. Every known rate and the NULL days after it share one number: again gaps and islands. SQL Server 2022 can write `LAST_VALUE(usd) IGNORE NULLS OVER (ORDER BY rate_date ROWS UNBOUNDED PRECEDING)`; the version here runs everywhere.",
+     "pg": "Same query. PostgreSQL has no `IGNORE NULLS` either.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #rates (rate_date DATE NOT NULL PRIMARY KEY, usd DECIMAL(12,2) NULL);\nINSERT INTO #rates (rate_date, usd)\nSELECT date_key,\n       CASE WHEN date_key = '20260601' OR is_weekend = 1 OR is_holiday = 1 THEN NULL\n            ELSE 12600 + 5 * (DAY(date_key) * 7 % 13) END\nFROM core.calendar\nWHERE date_key >= '20260601' AND date_key <= '20260620';"
+     }
+    },
+    {
+     "id": "d15-s06",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Where did the quiet customers go?",
+     "topic": "CROSS APPLY versus OUTER APPLY",
+     "brief": "Fix a report that drops customers.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "The report should list **all 43** customers of Jizzakh (`region_id = 9`) with their latest order, also those who never ordered (with NULL). Some customers are missing. Fix it.\n\nColumns: `customer_id`, `last_order_id`, `last_status`, sorted by `customer_id`.",
+     "starter": "SELECT c.customer_id, x.order_id AS last_order_id, x.status AS last_status\nFROM core.customers AS c\nCROSS APPLY (SELECT TOP (1) o.order_id, o.status\n             FROM market.orders AS o\n             WHERE o.customer_id = c.customer_id\n             ORDER BY o.order_date DESC, o.order_id DESC) AS x\nWHERE c.region_id = 9\nORDER BY c.customer_id;",
+     "hints": [
+      "How many rows do you get, and how many customers does the region have?",
+      "Which join keeps the left row without a partner? APPLY has the same two forms."
+     ],
+     "solution": "SELECT c.customer_id, x.order_id AS last_order_id, x.status AS last_status\nFROM core.customers AS c\nOUTER APPLY (SELECT TOP (1) o.order_id, o.status\n             FROM market.orders AS o\n             WHERE o.customer_id = c.customer_id\n             ORDER BY o.order_date DESC, o.order_id DESC) AS x\nWHERE c.region_id = 9\nORDER BY c.customer_id;",
+     "explain": "`CROSS APPLY` relates to `OUTER APPLY` like an inner join to a left join: when the right side returns no row, CROSS drops the left row. Rows that silently disappear are the most dangerous bug in reporting, because nobody misses what they do not see. Compare the count with the source.",
+     "pg": "`LEFT JOIN LATERAL (...) x ON true`",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d15-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "How many rows?",
+     "topic": "ROLLUP, CUBE, APPLY",
+     "minutes": 4,
+     "ticket": "A table has 2 shops, and each shop sold in the same 3 categories. All 6 combinations exist.",
+     "questions": [
+      {
+       "prompt": "How many rows does `GROUP BY ROLLUP (shop, category)` return?",
+       "type": "value",
+       "accept": [
+        "9"
+       ],
+       "explain": "6 details + 2 subtotals per shop + 1 grand total."
+      },
+      {
+       "prompt": "And `GROUP BY CUBE (shop, category)`?",
+       "type": "value",
+       "accept": [
+        "12"
+       ],
+       "explain": "CUBE adds the subtotals per category as well: 6 + 2 + 3 + 1."
+      },
+      {
+       "prompt": "`FROM a CROSS APPLY (SELECT a.qty * a.price AS total) AS t`: what is it good for?",
+       "type": "choice",
+       "options": [
+        "To name a calculation once and use it in SELECT, WHERE and ORDER BY",
+        "To multiply every row of a with every other",
+        "To calculate a running total"
+       ],
+       "answer": 0,
+       "explain": "Aliases of the SELECT list are not visible in WHERE. A calculation in APPLY is, so you write the formula only once."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: streams and functools",
+   "cheat": "```\nfrom functools import lru_cache, partial, reduce, singledispatch\nimport heapq, itertools, tempfile\n\n@lru_cache(maxsize=1000)\ndef rate(currency, day): ...                    # arguments must be hashable; the result is shared, do not change it\n\nto_int = partial(int, base=16)                  # a function with some arguments already filled in\nreduce(lambda total, x: total + x, numbers, 0)\n\nfor key, group in itertools.groupby(sorted_rows, key=lambda r: r[\"day\"]):   # streaming GROUP BY on sorted input\n    ...\nheapq.heappush(heap, item); heapq.heappushpop(heap, item); heap[0]          # heap[0] is the smallest item\nheapq.merge(*sorted_files)                                                   # merge sorted streams\n```\n\n| bigger than memory? | tool |\n|---|---|\n| filter, map, count, sum | generators, one row at a time |\n| group by with few groups | a dict of running totals |\n| group by with many groups | sort first, then `groupby` over the stream |\n| sort | sort pieces, write them to disk, `heapq.merge` |\n| join | sort both sides, walk along both (merge join) |",
+   "tasks": [
+    {
+     "id": "d15-p01",
+     "type": "python",
+     "title": "GROUP BY on a stream",
+     "topic": "itertools.groupby, generators",
+     "brief": "Aggregate sorted data without storing it.",
+     "minutes": 7,
+     "level": 2,
+     "drill": true,
+     "ticket": "A file with billions of lines is **sorted by key**. Write a generator `stream_totals(rows)` for tuples `(key, amount)` that yields `(key, count, total)` for each key, in order.\n\n- it must yield a group as soon as the next key begins; never collect the rows of a group in a list\n- if the keys are **not** sorted (a key is smaller than the one before), raise `ValueError`",
+     "starter": "def stream_totals(rows):\n    yield",
+     "hints": [
+      "`itertools.groupby(rows, key=...)` groups neighbours, and the groups are lazy.",
+      "Add up in a loop over the group; do not call `list(group)`.",
+      "Remember the previous key and compare."
+     ],
+     "tests": [
+      {
+       "name": "groups",
+       "code": "expect(list(stream_totals([('a', 1), ('a', 2), ('b', 5)])), [('a', 2, 3), ('b', 1, 5)], 'stream_totals(...)')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(list(stream_totals([])), [], 'stream_totals([])')"
+      },
+      {
+       "name": "unsorted input",
+       "code": "expect_raises(ValueError, lambda: list(stream_totals([('b', 1), ('a', 1)])))"
+      },
+      {
+       "name": "lazy",
+       "code": "import itertools\nread = []\ndef source():\n    for i in itertools.count():\n        read.append(i); yield (i // 3, 1)\ng = stream_totals(source())\nexpect(next(g), (0, 3, 3), 'first group of an endless stream')\nexpect_true(len(read) <= 4, 'read too far ahead: ' + str(len(read)) + ' rows')"
+      },
+      {
+       "name": "a key of None or 0 is a key",
+       "code": "expect(list(stream_totals([(0, 5), (0, 5)])), [(0, 2, 10)], 'key 0')"
+      }
+     ],
+     "solution": "from itertools import groupby\n\n\ndef stream_totals(rows):\n    previous = None\n    first = True\n    for key, group in groupby(rows, key=lambda row: row[0]):\n        if not first and key < previous:\n            raise ValueError(f\"input is not sorted: {key!r} after {previous!r}\")\n        first, previous = False, key\n        count = total = 0\n        for _, amount in group:\n            count += 1\n            total += amount\n        yield key, count, total",
+     "explain": "On sorted input, a group ends when the key changes, so one running total is enough, however many groups there are. Databases call this a *stream aggregate*; without sorted input they need a *hash aggregate* with one entry per group. Checking the order costs nothing and saves you from silently wrong results."
+    },
+    {
+     "id": "d15-p02",
+     "type": "python",
+     "title": "Sort more than fits",
+     "topic": "external merge sort",
+     "brief": "Sort a file in pieces and merge them.",
+     "minutes": 12,
+     "level": 3,
+     "ticket": "Write `sort_file(source, target, max_lines)`. It sorts the lines of a text file **as whole numbers** and writes them to `target`, one per line, but never holds more than `max_lines` lines in memory:\n\n1. read up to `max_lines` lines, sort them, write them to a temporary file; repeat\n2. merge the sorted pieces with `heapq.merge` and write the result line by line\n3. delete the temporary files\n\nReturn the number of pieces. An empty source creates an empty target and returns 0. The last line may or may not end with a line break.",
+     "starter": "import heapq\nimport os\nimport tempfile\nfrom itertools import islice\n\n\ndef sort_file(source, target, max_lines):\n    pass",
+     "hints": [
+      "`islice(numbers, max_lines)` takes the next piece from a generator.",
+      "Open all pieces, turn each into a generator of numbers and pass them to `heapq.merge(*streams)`.",
+      "Close and delete the files in a `finally` block."
+     ],
+     "tests": [
+      {
+       "name": "sorted as numbers",
+       "code": "open('in1.txt', 'w').write('10\\n9\\n100\\n1\\n55')\nn = sort_file('in1.txt', 'out1.txt', 2)\nexpect(open('out1.txt').read().split(), ['1', '9', '10', '55', '100'], 'content of the target')\nexpect(n, 3, 'number of pieces')"
+      },
+      {
+       "name": "duplicates and negative numbers",
+       "code": "open('in2.txt', 'w').write('5\\n-3\\n5\\n0\\n')\nsort_file('in2.txt', 'out2.txt', 3)\nexpect(open('out2.txt').read().split(), ['-3', '0', '5', '5'], 'content of the target')"
+      },
+      {
+       "name": "empty file",
+       "code": "open('in3.txt', 'w').write('')\nexpect(sort_file('in3.txt', 'out3.txt', 10), 0, 'number of pieces')\nexpect(open('out3.txt').read(), '', 'content of the target')"
+      },
+      {
+       "name": "temporary files are gone",
+       "code": "import os, tempfile\nopen('in4.txt', 'w').write('\\n'.join(str(i * 37 % 101) for i in range(100)))\nbefore = set(os.listdir('.')) | set(os.listdir(tempfile.gettempdir()))\nsort_file('in4.txt', 'out4.txt', 7)\nafter = set(os.listdir('.')) | set(os.listdir(tempfile.gettempdir()))\nexpect(sorted(after - before), ['out4.txt'], 'new files')\nexpect([int(x) for x in open('out4.txt').read().split()], sorted(i * 37 % 101 for i in range(100)), 'content of the target')"
+      }
+     ],
+     "solution": "import heapq\nimport os\nimport tempfile\nfrom itertools import islice\n\n\ndef write_piece(numbers):\n    handle, path = tempfile.mkstemp(suffix=\".piece\", text=True)\n    with os.fdopen(handle, \"w\") as fh:\n        fh.writelines(f\"{number}\\n\" for number in numbers)\n    return path\n\n\ndef sort_file(source, target, max_lines):\n    paths = []\n    with open(source) as fh:\n        numbers = (int(line) for line in fh if line.strip())\n        while piece := sorted(islice(numbers, max_lines)):\n            paths.append(write_piece(piece))\n    files = [open(path) for path in paths]\n    try:\n        streams = [(int(line) for line in fh) for fh in files]\n        with open(target, \"w\") as out:\n            out.writelines(f\"{number}\\n\" for number in heapq.merge(*streams))\n    finally:\n        for fh in files:\n            fh.close()\n        for path in paths:\n            os.remove(path)\n    return len(paths)",
+     "explain": "Every database sorts like this when a sort does not fit into memory: the \"spill to tempdb\" that you can see in SQL Server plans. The merge holds one line per piece. In an interview, you rarely have to write all of it, but the idea in three sentences belongs to the middle level."
+    },
+    {
+     "id": "d15-p03",
+     "type": "python",
+     "title": "Top three per shop, one pass",
+     "topic": "a heap per group",
+     "brief": "Keep only the best N per group while streaming.",
+     "minutes": 8,
+     "level": 3,
+     "drill": true,
+     "ticket": "Write `top_per_group(rows, n)`. `rows` is an iterator of `(group, score, item)`, unsorted and huge. Return a dict `{group: [(score, item), ...]}` with the `n` highest scores per group, highest first; ties by item, alphabetically first.\n\nHold at most `n` entries per group at any time (plus the current row). Groups in the dict are sorted by name.",
+     "starter": "import heapq\n\n\ndef top_per_group(rows, n):\n    pass",
+     "hints": [
+      "Keep a small list per group and drop the worst entry when it grows beyond `n`.",
+      "A key such as `(-score, item)` sorts the best first.",
+      "You may sort the small list after each insertion: with n = 3 that costs almost nothing."
+     ],
+     "tests": [
+      {
+       "name": "two groups",
+       "code": "rows = [('b', 5, 'x'), ('a', 1, 'p'), ('a', 9, 'q'), ('a', 4, 'r'), ('b', 7, 'y')]\nexpect(top_per_group(iter(rows), 2), {'a': [(9, 'q'), (4, 'r')], 'b': [(7, 'y'), (5, 'x')]}, 'top_per_group(rows, 2)')"
+      },
+      {
+       "name": "ties",
+       "code": "rows = [('a', 5, 'z'), ('a', 5, 'b'), ('a', 5, 'k')]\nexpect(top_per_group(iter(rows), 2), {'a': [(5, 'b'), (5, 'k')]}, 'ties')"
+      },
+      {
+       "name": "order of the groups",
+       "code": "expect(list(top_per_group(iter([('z', 1, 'a'), ('b', 1, 'a')]), 1)), ['b', 'z'], 'groups')"
+      },
+      {
+       "name": "memory",
+       "code": "import tracemalloc\ndef rows():\n    for i in range(40000): yield ('g' + str(i % 3), (i * 7919) % 100003, 'item' + str(i))\ntracemalloc.start()\nr = top_per_group(rows(), 3)\npeak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()\nexpect([len(v) for v in r.values()], [3, 3, 3], 'entries per group')\nexpect_true(peak < 400000, 'used ' + str(peak // 1024) + ' KB for 40,000 rows, so it keeps too many of them')"
+      }
+     ],
+     "solution": "class Entry:\n    __slots__ = (\"score\", \"item\")\n\n    def __init__(self, score, item):\n        self.score, self.item = score, item\n\n    def __lt__(self, other):          # the \"smallest\" entry is the first to be thrown out\n        return (self.score, other.item) < (other.score, self.item)\n\n\nimport heapq\n\n\ndef top_per_group(rows, n):\n    heaps = {}\n    for group, score, item in rows:\n        heap = heaps.setdefault(group, [])\n        entry = Entry(score, item)\n        if len(heap) < n:\n            heapq.heappush(heap, entry)\n        else:\n            heapq.heappushpop(heap, entry)\n    return {\n        group: [(e.score, e.item) for e in sorted(heaps[group], reverse=True)]\n        for group in sorted(heaps)\n    }",
+     "explain": "A min-heap keeps the worst of the best at the top, so one comparison decides whether a new row matters. The class turns the tie rule around for the item; for numbers a minus sign would do. A simpler correct variant: keep a list of up to n + 1 entries per group, sort by `(-score, item)` and cut after each row. For a small `n`, that is fast enough."
+    },
+    {
+     "id": "d15-p04",
+     "type": "python",
+     "title": "JSON does not know dates",
+     "topic": "recursion, type conversion",
+     "brief": "Make any nested structure ready for JSON.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "`json.dumps` fails for dates, `Decimal`, sets and dataclasses. Write `to_plain(value)` that converts a nested structure so that `json.dumps` accepts it:\n\n- `datetime` and `date`: ISO text (`2026-06-01T10:00:00`, `2026-06-01`)\n- `Decimal`: `int` if it is a whole number, otherwise `float`\n- `set`: a sorted list; `tuple` and `list`: a list\n- dict: keys become text, values are converted\n- dataclass objects: a dict of their fields\n- text, numbers, bool and None stay; everything else raises `TypeError`",
+     "starter": "import dataclasses\nfrom datetime import date, datetime\nfrom decimal import Decimal\n\n\ndef to_plain(value):\n    pass",
+     "hints": [
+      "Begin with the types that stay as they are.",
+      "Containers call `to_plain` for each of their items.",
+      "`dataclasses.is_dataclass(value)` and `dataclasses.fields(value)`"
+     ],
+     "tests": [
+      {
+       "name": "dates and decimals",
+       "code": "from datetime import date, datetime\nfrom decimal import Decimal\nexpect(to_plain({'d': date(2026, 6, 1), 't': datetime(2026, 6, 1, 10), 'a': Decimal('5.00'), 'b': Decimal('2.5')}), {'d': '2026-06-01', 't': '2026-06-01T10:00:00', 'a': 5, 'b': 2.5}, 'to_plain(...)')"
+      },
+      {
+       "name": "containers",
+       "code": "expect(to_plain({1: (1, {3, 2}), 'x': [None, True]}), {'1': [1, [2, 3]], 'x': [None, True]}, 'to_plain(...)')"
+      },
+      {
+       "name": "dataclass inside a list",
+       "code": "import dataclasses\nfrom decimal import Decimal\n@dataclasses.dataclass\nclass P:\n    name: str\n    price: Decimal\nexpect(to_plain([P('tea', Decimal('1.5'))]), [{'name': 'tea', 'price': 1.5}], 'to_plain([P(...)])')"
+      },
+      {
+       "name": "json accepts the result",
+       "code": "import json\nfrom datetime import date\nexpect(json.dumps(to_plain({'x': {date(2026, 1, 1)}})), '{\"x\": [\"2026-01-01\"]}', 'json text')"
+      },
+      {
+       "name": "unknown types",
+       "code": "expect_raises(TypeError, lambda: to_plain({'f': len}))"
+      }
+     ],
+     "solution": "import dataclasses\nfrom datetime import date, datetime\nfrom decimal import Decimal\n\n\ndef to_plain(value):\n    if value is None or isinstance(value, (str, bool, int, float)):\n        return value\n    if isinstance(value, (datetime, date)):\n        return value.isoformat()\n    if isinstance(value, Decimal):\n        return int(value) if value == value.to_integral_value() else float(value)\n    if isinstance(value, dict):\n        return {str(key): to_plain(item) for key, item in value.items()}\n    if isinstance(value, (set, frozenset)):\n        return sorted(to_plain(item) for item in value)\n    if isinstance(value, (list, tuple)):\n        return [to_plain(item) for item in value]\n    if dataclasses.is_dataclass(value) and not isinstance(value, type):\n        return {field.name: to_plain(getattr(value, field.name)) for field in dataclasses.fields(value)}\n    raise TypeError(f\"cannot convert {type(value).__name__}\")",
+     "explain": "One function, one rule per type, recursion for the containers. Raising an error for unknown types is better than `str(value)`, which would write something like `<built-in function len>` into your data. `functools.singledispatch` offers another way to split the rules by type."
+    },
+    {
+     "id": "d15-p05",
+     "type": "python",
+     "kind": "fix",
+     "title": "The cache that changes its mind",
+     "topic": "lru_cache and mutable results",
+     "brief": "Fix a cached function whose results get damaged.",
+     "minutes": 6,
+     "level": 3,
+     "ticket": "`shop_regions(shop_id)` reads from a slow source (`source`, a function), so it is cached. Since then, strange regions appear: callers change the returned list, and with it the cached one.\n\nFix it: the source is still asked only once per shop, but no caller can damage the result for others. The function must still return a **list**.",
+     "starter": "from functools import lru_cache\n\n\ndef make_lookup(source):\n    @lru_cache(maxsize=None)\n    def shop_regions(shop_id):\n        return source(shop_id)\n\n    return shop_regions",
+     "hints": [
+      "What exactly does `lru_cache` store, and what does it return the second time?",
+      "Cache a tuple inside, return `list(...)` outside."
+     ],
+     "tests": [
+      {
+       "name": "callers cannot damage the cache",
+       "code": "f = make_lookup(lambda s: [1, 2])\nf(7).append(99)\nexpect(f(7), [1, 2], 'second call')"
+      },
+      {
+       "name": "the source is asked once per shop",
+       "code": "asked = []\ndef source(s):\n    asked.append(s)\n    return [s]\nf = make_lookup(source)\nf(1); f(1); f(2); f(1)\nexpect(asked, [1, 2], 'calls of the source')"
+      },
+      {
+       "name": "returns a list",
+       "code": "expect(type(make_lookup(lambda s: [1])(1)).__name__, 'list', 'type of the result')"
+      }
+     ],
+     "solution": "from functools import lru_cache\n\n\ndef make_lookup(source):\n    @lru_cache(maxsize=None)\n    def cached(shop_id):\n        return tuple(source(shop_id))\n\n    def shop_regions(shop_id):\n        return list(cached(shop_id))\n\n    return shop_regions",
+     "explain": "A cache returns the **same object** every time. Store something immutable (a tuple) and hand out copies. The other famous trap: `lru_cache` never forgets by itself, so data that changes in the database needs an expiry time or a `cache_clear()` at the start of each run."
+    },
+    {
+     "id": "d15-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "functools warm-up",
+     "topic": "reduce, partial, late evaluation",
+     "minutes": 3,
+     "ticket": "```python\nfrom functools import partial, reduce\n\ndigits = [4, 0, 7]\nprint(reduce(lambda acc, d: acc * 10 + d, digits, 0))\n\ndef scale(x, factor):\n    return x * factor\n\ndouble = partial(scale, factor=2)\nprint(list(map(double, [1, 2, 3])))\n```",
+     "questions": [
+      {
+       "prompt": "What does the first `print` show?",
+       "type": "value",
+       "accept": [
+        "407"
+       ],
+       "explain": "0 → 4 → 40 → 407. `reduce` carries an accumulator through the list."
+      },
+      {
+       "prompt": "What does the second `print` show?",
+       "type": "value",
+       "accept": [
+        "[2, 4, 6]",
+        "[2,4,6]"
+       ],
+       "explain": "`partial` creates a function with `factor` already filled in."
+      },
+      {
+       "prompt": "`lru_cache` decorates a function that takes a list as its argument. What happens at the first call?",
+       "type": "choice",
+       "options": [
+        "TypeError, because a list is not hashable",
+        "It works, but is never cached",
+        "The list is converted to a tuple"
+       ],
+       "answer": 0,
+       "explain": "The arguments are the key of an internal dict, so they must be hashable. Pass a tuple instead."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d15-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "When do you use CROSS APPLY instead of a join?",
+       "a": "When the right side depends on the current left row: a `TOP (n) ... ORDER BY` per customer, a table-valued function with a column as its argument, or parsing JSON or a delimited list in a column. A join cannot do that, because its two sides are independent.\n\nI also use it to name a calculation once. `OUTER APPLY` keeps left rows for which the right side is empty.",
+       "topic": "apply"
+      },
+      {
+       "q": "Which physical join algorithms does SQL Server have?",
+       "a": "**Nested loops:** for every row of the outer input, look up the inner one; ideal for few rows and a good index. **Merge join:** both inputs sorted by the key, walk along both; very efficient for large sorted inputs. **Hash join:** build a hash table from the smaller input and probe with the larger one; the workhorse for large unsorted data, but it needs memory and may spill.\n\nThe optimizer chooses by estimated row counts, so wrong statistics lead to the wrong join.",
+       "topic": "performance"
+      },
+      {
+       "q": "How do you process a file that is larger than memory?",
+       "a": "As a stream. I read it line by line or in chunks with generators, keep only running aggregates, and write results in batches. For sorting, I sort pieces and merge them; for joining, I sort both sides or load the smaller side into a dict.\n\nOften the best answer is to load the file into a database or to use a tool such as Spark or DuckDB, which do exactly this for me.",
+       "topic": "python"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d15-b01",
+     "type": "sql",
+     "title": "Bought together",
+     "topic": "self join on baskets, support and confidence",
+     "brief": "Which categories appear in the same order?",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Basket analysis for the recommendation team. Take **delivered** orders of all years and look at the **categories** in each order (each category once per order).\n\nFor every **pair** of categories that appears together in **at least 100** orders:\n\n- `category_a`, `category_b`: names, `category_a` is the one with the smaller `category_id`\n- `orders_together`\n- `confidence_pct`: how many percent of the delivered orders with category A also contain category B, 1 decimal\n- most common pairs first, then `category_a`, `category_b`; at most **15** rows",
+     "starter": "-- Your query",
+     "hints": [
+      "Step 1: distinct pairs of order and category.",
+      "Step 2: self join on `order_id` with `b.category_id > a.category_id`.",
+      "Step 3: divide by the number of orders with category A."
+     ],
+     "solution": "WITH baskets AS (\n    SELECT DISTINCT o.order_id, p.category_id\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    JOIN market.products AS p ON p.product_id = oi.product_id\n    WHERE o.status = 'delivered'\n),\ncategory_orders AS (\n    SELECT category_id, COUNT(*) AS orders\n    FROM baskets\n    GROUP BY category_id\n),\npairs AS (\n    SELECT a.category_id AS id_a, b.category_id AS id_b, COUNT(*) AS orders_together\n    FROM baskets AS a\n    JOIN baskets AS b ON b.order_id = a.order_id\n                     AND b.category_id > a.category_id\n    GROUP BY a.category_id, b.category_id\n    HAVING COUNT(*) >= 100\n)\nSELECT TOP (15)\n       ca.category_name AS category_a,\n       cb.category_name AS category_b,\n       p.orders_together,\n       CAST(ROUND(100.0 * p.orders_together / co.orders, 1) AS DECIMAL(5,1)) AS confidence_pct\nFROM pairs AS p\nJOIN category_orders AS co ON co.category_id = p.id_a\nJOIN market.categories AS ca ON ca.category_id = p.id_a\nJOIN market.categories AS cb ON cb.category_id = p.id_b\nORDER BY p.orders_together DESC, ca.category_name, cb.category_name;",
+     "explain": "Joining the baskets to themselves on the order gives all pairs; `b > a` keeps each pair once and drops a category paired with itself. The number of orders together is the *support*, the share relative to A the *confidence*. Without the DISTINCT in the first step, two phones and three cables would count as six pairs.",
+     "pg": "Identical with `LIMIT 15`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d15-b02",
+     "type": "python",
+     "title": "Merge join",
+     "topic": "two sorted streams",
+     "brief": "Join two huge sorted inputs without loading either.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "Two exports are both sorted by key and too large for memory. Write a generator `merge_join(left, right, how=\"inner\")`:\n\n- `left` and `right` yield tuples `(key, value)`, sorted by key; keys can repeat on **both** sides\n- it yields `(key, left_value, right_value)` for every matching combination, in the order of the left side and, for one left row, in the order of the right side\n- `how=\"left\"`: left rows without a partner appear once with `None`\n- any other `how` raises `ValueError` when you start to iterate\n- keep at most the right rows of **one** key in memory",
+     "starter": "def merge_join(left, right, how=\"inner\"):\n    yield",
+     "hints": [
+      "Group the right side by key with `groupby`, so that you always hold one key.",
+      "For each left row: move the right side forward while its key is smaller.",
+      "Do not consume the right group after the first match; the next left row may have the same key."
+     ],
+     "tests": [
+      {
+       "name": "inner join",
+       "code": "expect(list(merge_join([(1, 'a'), (2, 'b'), (4, 'd')], [(1, 'x'), (3, 'y'), (4, 'z')])), [(1, 'a', 'x'), (4, 'd', 'z')], 'inner')"
+      },
+      {
+       "name": "left join",
+       "code": "expect(list(merge_join([(1, 'a'), (2, 'b')], [(2, 'x')], how='left')), [(1, 'a', None), (2, 'b', 'x')], 'left')"
+      },
+      {
+       "name": "repeated keys on both sides",
+       "code": "expect(list(merge_join([(1, 'a'), (1, 'b')], [(1, 'x'), (1, 'y')])), [(1, 'a', 'x'), (1, 'a', 'y'), (1, 'b', 'x'), (1, 'b', 'y')], 'inner with repeated keys')"
+      },
+      {
+       "name": "one side empty",
+       "code": "expect(list(merge_join([], [(1, 'x')])), [], 'empty left side')\nexpect(list(merge_join([(1, 'a')], [], how='left')), [(1, 'a', None)], 'empty right side')"
+      },
+      {
+       "name": "extra rows on the right at the start and the end",
+       "code": "expect(list(merge_join([(5, 'a')], [(1, 'x'), (2, 'x'), (5, 'm'), (9, 'x')], how='left')), [(5, 'a', 'm')], 'left')"
+      },
+      {
+       "name": "wrong value for how",
+       "code": "expect_raises(ValueError, lambda: list(merge_join([], [], how='outer')))"
+      },
+      {
+       "name": "works with endless streams",
+       "code": "import itertools\nl = ((i, 'l') for i in itertools.count(0, 2))\nr = ((i, 'r') for i in itertools.count(0, 3))\ng = merge_join(l, r)\nexpect([next(g)[0] for _ in range(4)], [0, 6, 12, 18], 'first four keys')"
+      }
+     ],
+     "solution": "from itertools import groupby\n\n\ndef merge_join(left, right, how=\"inner\"):\n    if how not in (\"inner\", \"left\"):\n        raise ValueError(f\"unknown join type {how!r}\")\n    groups = groupby(right, key=lambda row: row[0])\n    done = object()\n    right_key, right_values = None, []\n    exhausted = False\n    started = False\n    for key, value in left:\n        while not exhausted and (not started or right_key < key):\n            item = next(groups, done)\n            if item is done:\n                exhausted, right_values, right_key = True, [], None\n                break\n            started = True\n            right_key = item[0]\n            right_values = [v for _, v in item[1]] if right_key >= key else []\n        if not exhausted and started and right_key == key:\n            for right_value in right_values:\n                yield key, value, right_value\n        elif how == \"left\":\n            yield key, value, None",
+     "explain": "Both sides move forward only: whoever is behind takes the next step. Because a left key can repeat, the right rows of the current key must be remembered; everything else can be forgotten. SQL Server chooses this *merge join* when both inputs are already sorted by an index. The other two physical joins are the *hash join* (a dict on the smaller side) and *nested loops* (a seek for every row)."
+    }
+   ]
+  }
+ ]
+}

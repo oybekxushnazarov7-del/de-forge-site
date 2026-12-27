@@ -1,0 +1,659 @@
+{
+ "id": "d05",
+ "title": "Window functions I and files",
+ "intro": "Window functions are the topic that separates people who know SQL from people who use it. In Python you start moving data in and out of files, the daily bread of every pipeline.",
+ "sections": [
+  {
+   "id": "sql",
+   "title": "SQL: rank, number, compare",
+   "cheat": "```\nROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC)   -- 1 2 3 4   always unique\nRANK()       OVER (PARTITION BY dept ORDER BY salary DESC)   -- 1 2 2 4   gaps after ties\nDENSE_RANK() OVER (PARTITION BY dept ORDER BY salary DESC)   -- 1 2 2 3   no gaps\n\nSUM(amount)  OVER (PARTITION BY customer_id)                 -- group total next to every row\nCOUNT(*)     OVER ()                                         -- total of the whole result\n```\n\n- A window function adds a column; it never removes rows. `GROUP BY` collapses rows, `PARTITION BY` does not.\n- Window functions run **after** WHERE, GROUP BY and HAVING. You can use them only in SELECT and ORDER BY, so filter in an outer query:\n\n```\nWITH ranked AS (\n    SELECT ..., ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date DESC, order_id DESC) AS rn\n    FROM market.orders\n)\nSELECT ... FROM ranked WHERE rn = 1;\n```\n\n- **Top N per group:** `ROW_NUMBER` for exactly N rows, `DENSE_RANK` for the N highest *values*.\n- **Deduplicate:** number the copies with `ROW_NUMBER` (best copy first) and keep number 1.\n- Always add a tie-breaker (a unique column) to the ORDER BY of `ROW_NUMBER`, or the result may change between runs.",
+   "tasks": [
+    {
+     "id": "d05-s01",
+     "type": "sql",
+     "title": "Three ways to rank",
+     "topic": "ROW_NUMBER, RANK, DENSE_RANK",
+     "brief": "Compare the three ranking functions on one salary list.",
+     "minutes": 7,
+     "level": 1,
+     "ticket": "See the difference with your own eyes. For **current** employees (no `termination_date`) of department **7**, return:\n\n- `full_name`, `salary`\n- `row_no`: `ROW_NUMBER`, by salary from high to low, then `employee_id`\n- `rnk`: `RANK` by salary from high to low\n- `dense_rnk`: `DENSE_RANK` by salary from high to low\n\nSorted by `row_no`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Pattern: `FUNCTION() OVER (ORDER BY ...)`.",
+      "Only `ROW_NUMBER` needs the tie-breaker `employee_id`."
+     ],
+     "solution": "SELECT full_name,\n       salary,\n       ROW_NUMBER() OVER (ORDER BY salary DESC, employee_id) AS row_no,\n       RANK()       OVER (ORDER BY salary DESC) AS rnk,\n       DENSE_RANK() OVER (ORDER BY salary DESC) AS dense_rnk\nFROM hr.employees\nWHERE department_id = 7\n  AND termination_date IS NULL\nORDER BY row_no;",
+     "explain": "Find a pair of equal salaries in the result. `ROW_NUMBER` still counts on, `RANK` gives both the same number and then skips, `DENSE_RANK` gives both the same number and does not skip. The rows themselves are untouched: a window function only adds columns.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s02",
+     "type": "sql",
+     "title": "The latest order of every customer",
+     "topic": "ROW_NUMBER, one row per group",
+     "brief": "One row per customer: their most recent order.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For customers who live in region **12**, return their **most recent order**:\n\n- `customer_id`, `order_id`, `order_date`, `status`\n- if two orders have the same time, take the higher `order_id`\n- sorted by `customer_id`",
+     "starter": "-- Your query",
+     "hints": [
+      "Number the orders inside each customer, newest first.",
+      "You cannot filter on the number in the same SELECT. Put it in a CTE."
+     ],
+     "solution": "WITH ranked AS (\n    SELECT o.customer_id, o.order_id, o.order_date, o.status,\n           ROW_NUMBER() OVER (PARTITION BY o.customer_id\n                              ORDER BY o.order_date DESC, o.order_id DESC) AS rn\n    FROM market.orders AS o\n    JOIN core.customers AS c ON c.customer_id = o.customer_id\n    WHERE c.region_id = 12\n)\nSELECT customer_id, order_id, order_date, status\nFROM ranked\nWHERE rn = 1\nORDER BY customer_id;",
+     "explain": "\"The latest X per Y\" is the most common window-function question of all. Partition by Y, order by time from new to old, keep number 1. `GROUP BY` with `MAX(order_date)` gives you the date but not the other columns of that order.",
+     "pg": "Same query. PostgreSQL also has a shortcut: `SELECT DISTINCT ON (customer_id) ... ORDER BY customer_id, order_date DESC`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s03",
+     "type": "sql",
+     "title": "The third highest salary",
+     "topic": "DENSE_RANK, nth value",
+     "brief": "The famous nth-highest-salary question, per department.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For every department, find the employees with the **third highest distinct salary** among **current** employees.\n\n- `department_name`, `full_name`, `salary`\n- departments with fewer than three different salaries do not appear\n- sorted by `department_name`, then `full_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "Which of the three ranking functions has no gaps after ties?",
+      "Partition by department, order by salary from high to low, keep position 3 in an outer query."
+     ],
+     "solution": "WITH ranked AS (\n    SELECT e.department_id, e.full_name, e.salary,\n           DENSE_RANK() OVER (PARTITION BY e.department_id ORDER BY e.salary DESC) AS pos\n    FROM hr.employees AS e\n    WHERE e.termination_date IS NULL\n)\nSELECT d.department_name, r.full_name, r.salary\nFROM ranked AS r\nJOIN hr.departments AS d ON d.department_id = r.department_id\nWHERE r.pos = 3\nORDER BY d.department_name, r.full_name;",
+     "explain": "\"Third highest salary\" means the third highest *value*, so ties must share a position without creating a gap: `DENSE_RANK`. With `RANK`, two people sharing second place would leave no third place at all. In an interview, ask how ties should be handled before you choose.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s04",
+     "type": "sql",
+     "title": "Shelf leaders",
+     "topic": "top N per group after a join",
+     "brief": "The two most expensive active products in each electronics category.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "For every category whose parent is **Electronics** (`parent_id = 1`), return the **two** most expensive **active** products:\n\n- `category_name`, `product_name`, `price`, `place` (1 or 2)\n- exactly two rows per category; equal prices are ordered by `product_id`\n- sorted by `category_name`, then `place`",
+     "starter": "-- Your query",
+     "hints": [
+      "Join and filter first, number inside the same CTE.",
+      "`WHERE place <= 2` belongs to the outer query."
+     ],
+     "solution": "WITH ranked AS (\n    SELECT c.category_name, p.product_name, p.price,\n           ROW_NUMBER() OVER (PARTITION BY c.category_id\n                              ORDER BY p.price DESC, p.product_id) AS place\n    FROM market.products AS p\n    JOIN market.categories AS c ON c.category_id = p.category_id\n    WHERE c.parent_id = 1\n      AND p.is_active = 1\n)\nSELECT category_name, product_name, price, place\nFROM ranked\nWHERE place <= 2\nORDER BY category_name, place;",
+     "explain": "\"Exactly two rows\" calls for `ROW_NUMBER`. If the request were \"the two highest prices, however many products share them\", it would be `DENSE_RANK`. Joins and filters go inside the CTE, because the numbering must only see the rows that matter.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s05",
+     "type": "sql",
+     "title": "Share of the total",
+     "topic": "SUM() OVER for percentages",
+     "brief": "Each payment method's share of the money.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "For **successful** payments made in **2026**:\n\n- `method`\n- `total`: sum of `amount`\n- `share_pct`: the method's share of all money in percent, rounded to 1 decimal\n- highest total first\n\nUse a window function for the grand total, not a subquery.",
+     "starter": "-- Your query",
+     "hints": [
+      "First write the normal GROUP BY.",
+      "The window function sees the grouped rows: `SUM(SUM(amount)) OVER ()`."
+     ],
+     "solution": "SELECT method,\n       SUM(amount) AS total,\n       CAST(ROUND(100.0 * SUM(amount) / SUM(SUM(amount)) OVER (), 1) AS DECIMAL(5,1)) AS share_pct\nFROM pay.payments\nWHERE status = 'success'\n  AND paid_at >= '20260101'\nGROUP BY method\nORDER BY total DESC;",
+     "explain": "`SUM(SUM(amount)) OVER ()` looks odd but is logical: window functions run after GROUP BY, so the inner SUM is the group total and the outer one adds the groups up. Empty parentheses mean the window is the whole result.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s06",
+     "type": "sql",
+     "title": "Paid above the department",
+     "topic": "AVG() OVER, comparing a row with its group",
+     "brief": "Employees next to their department's average.",
+     "minutes": 8,
+     "level": 2,
+     "ticket": "HR wants a quick look at outliers. Among **current** employees, return those who earn **at least 60% more** than the average of their department:\n\n- `full_name`, `department_id`, `salary`\n- `dept_avg`: the department average, rounded to a whole number\n- sorted by `department_id`, then `salary` from high to low, then `employee_id` (which is not returned)",
+     "starter": "-- Your query",
+     "hints": [
+      "`AVG(salary) OVER (PARTITION BY department_id)` puts the average on every row.",
+      "Filter in an outer query, using the unrounded average."
+     ],
+     "solution": "WITH x AS (\n    SELECT employee_id, full_name, department_id, salary,\n           AVG(salary) OVER (PARTITION BY department_id) AS dept_avg\n    FROM hr.employees\n    WHERE termination_date IS NULL\n)\nSELECT full_name, department_id, salary, CAST(ROUND(dept_avg, 0) AS DECIMAL(12,0)) AS dept_avg\nFROM x\nWHERE salary >= 1.6 * dept_avg\nORDER BY department_id, salary DESC, employee_id;",
+     "explain": "Yesterday you solved this kind of question with a correlated subquery. The window version reads the table once and lets you show the average and compare with it in the same query. Aggregates used as window functions need no ORDER BY when you want the value for the whole partition.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s07",
+     "type": "sql",
+     "title": "Clean the order feed",
+     "topic": "deduplication with ROW_NUMBER",
+     "brief": "Keep only the newest version of each order from a feed.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "`stg.orders_feed` receives order changes in batches. The same order can arrive several times, and even twice in the same batch.\n\nReturn the **current version** of every order in the feed:\n\n- `order_id`, `status`, `updated_at`, `batch_id`\n- the current version is the row with the latest `updated_at`; if two rows have the same time, the higher `feed_id` wins\n- sorted by `order_id`\n\nThe feed has 407 rows and 268 different orders.",
+     "starter": "-- Your query",
+     "hints": [
+      "What identifies an order? That is the PARTITION BY.",
+      "What makes a version the best one? That is the ORDER BY, newest first, with `feed_id` as tie-breaker."
+     ],
+     "solution": "WITH versions AS (\n    SELECT feed_id, order_id, status, updated_at, batch_id,\n           ROW_NUMBER() OVER (PARTITION BY order_id\n                              ORDER BY updated_at DESC, feed_id DESC) AS rn\n    FROM stg.orders_feed\n)\nSELECT order_id, status, updated_at, batch_id\nFROM versions\nWHERE rn = 1\nORDER BY order_id;",
+     "explain": "This is the standard first step of every incremental load: reduce the incoming data to one row per business key before you touch the target. Without a tie-breaker, two rows with the same `updated_at` would make the result random. You will build the full load from this query on day 11.",
+     "pg": "Identical in PostgreSQL, or `DISTINCT ON (order_id)`.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s08",
+     "type": "sql",
+     "kind": "fix",
+     "title": "Filter that will not run",
+     "topic": "logical processing order",
+     "brief": "Fix a window function used in the wrong place.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "A colleague wants the **largest successful payment of each day** in the first week of **June 2026** (1 to 7 June). The query fails with an error.\n\nFix it. Expected columns: `pay_day`, `payment_id`, `amount`, one row per day, sorted by `pay_day`. If two payments tie, the lower `payment_id` wins.",
+     "starter": "SELECT CAST(paid_at AS DATE) AS pay_day,\n       payment_id,\n       amount\nFROM pay.payments\nWHERE status = 'success'\n  AND paid_at >= '20260601'\n  AND paid_at <  '20260608'\n  AND ROW_NUMBER() OVER (PARTITION BY CAST(paid_at AS DATE)\n                         ORDER BY amount DESC, payment_id) = 1\nORDER BY pay_day;",
+     "hints": [
+      "Read the error message: where are windowed functions allowed?",
+      "Move the query with `ROW_NUMBER` into a CTE and filter outside."
+     ],
+     "solution": "WITH ranked AS (\n    SELECT CAST(paid_at AS DATE) AS pay_day,\n           payment_id,\n           amount,\n           ROW_NUMBER() OVER (PARTITION BY CAST(paid_at AS DATE)\n                              ORDER BY amount DESC, payment_id) AS rn\n    FROM pay.payments\n    WHERE status = 'success'\n      AND paid_at >= '20260601'\n      AND paid_at <  '20260608'\n)\nSELECT pay_day, payment_id, amount\nFROM ranked\nWHERE rn = 1\nORDER BY pay_day;",
+     "explain": "The logical order is FROM, WHERE, GROUP BY, HAVING, SELECT (window functions are calculated here), ORDER BY. When WHERE runs, the row numbers do not exist yet, so SQL Server refuses. One more level of query makes them ordinary columns.",
+     "pg": "PostgreSQL has the same rule. Some warehouses (Snowflake, BigQuery, DuckDB) offer `QUALIFY` to filter window functions directly.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-s09",
+     "type": "sql",
+     "title": "Row 41 of how many?",
+     "topic": "COUNT(*) OVER () with paging",
+     "brief": "A page of results together with the total count.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "The admin panel shows reviews page by page and needs the total number for the pager.\n\nReturn page **3** (20 rows per page) of all **1-star** reviews, newest first (`review_date`, then `review_id`, both descending):\n\n- `review_id`, `product_id`, `review_date`\n- `total_rows`: number of all 1-star reviews, repeated on every row",
+     "starter": "-- Your query",
+     "hints": [
+      "Skip two pages of 20 rows.",
+      "An empty `OVER ()` counts the whole result before paging."
+     ],
+     "solution": "SELECT review_id, product_id, review_date,\n       COUNT(*) OVER () AS total_rows\nFROM market.reviews\nWHERE rating = 1\nORDER BY review_date DESC, review_id DESC\nOFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY;",
+     "explain": "`COUNT(*) OVER ()` is calculated before OFFSET cuts the page, so it counts all matching rows. It saves a second query, at the price of reading all matches. For very large tables, paging by key (`WHERE review_id < @last_seen`) is faster than large offsets.",
+     "pg": "Identical; `LIMIT 20 OFFSET 40` also works.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Ranks in your head",
+     "topic": "ranking functions with ties",
+     "minutes": 4,
+     "ticket": "A column `score` holds the values **50, 40, 40, 30**. All three functions use `ORDER BY score DESC`.",
+     "questions": [
+      {
+       "prompt": "What does `RANK()` give to the row with 30?",
+       "type": "value",
+       "accept": [
+        "4"
+       ],
+       "explain": "Two rows share rank 2, so rank 3 is skipped."
+      },
+      {
+       "prompt": "What does `DENSE_RANK()` give to the row with 30?",
+       "type": "value",
+       "accept": [
+        "3"
+       ],
+       "explain": "No gap after the tie: 1, 2, 2, 3."
+      },
+      {
+       "prompt": "You run `ROW_NUMBER() OVER (ORDER BY score DESC)` twice. Which rows may change their number between runs?",
+       "type": "choice",
+       "options": [
+        "The two rows with 40",
+        "No row",
+        "All four rows"
+       ],
+       "answer": 0,
+       "explain": "The order inside a tie is not defined, so SQL Server may return either row first. Add a unique column to the ORDER BY to make it stable."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "python",
+   "title": "Python: CSV, JSON and folders",
+   "cheat": "```\nfrom pathlib import Path\nimport csv, json\n\npath = Path(\"data\") / \"orders.csv\"\npath.exists()   path.name   path.stem   path.suffix        # orders.csv / orders / .csv\nsorted(Path(\"data\").glob(\"orders_*.csv\"))\npath.read_text(encoding=\"utf-8\")\nPath(\"out\").mkdir(parents=True, exist_ok=True)\n\nwith open(path, newline=\"\", encoding=\"utf-8\") as fh:       # the file closes itself\n    for row in csv.DictReader(fh):                         # every row is a dict of strings\n        total += float(row[\"amount\"])\n\nwith open(\"out.csv\", \"w\", newline=\"\", encoding=\"utf-8\") as fh:\n    writer = csv.DictWriter(fh, fieldnames=[\"id\", \"name\"])\n    writer.writeheader()\n    writer.writerows(rows)\n\njson.loads(text)   json.dumps(obj, ensure_ascii=False, indent=2)     # strings\njson.load(fh)      json.dump(obj, fh)                                 # files\n```\n\n- Mode `\"w\"` empties the file first, `\"a\"` appends, `\"x\"` fails if the file exists.\n- Always pass `encoding=\"utf-8\"`. On Windows the default is a different encoding and breaks non-English names.\n- Never split CSV lines with `split(\",\")`: quoted values may contain commas and line breaks.\n- **JSON Lines** (`.jsonl`): one JSON object per line. Easy to append, easy to stream.",
+   "tasks": [
+    {
+     "id": "d05-p01",
+     "type": "python",
+     "title": "Totals from a CSV",
+     "topic": "csv.DictReader",
+     "brief": "Read a payments file and total it per method.",
+     "minutes": 7,
+     "level": 1,
+     "drill": true,
+     "ticket": "The file `payments.csv` lies in the working folder:\n\n```\npayment_id,method,amount,status\n1,card,120000.50,success\n2,cash,45000,success\n3,card,80000,failed\n```\n\nWrite `totals_by_method(path)` that returns a dict `{method: total}` for rows with status `success`, each total rounded to 2 decimals.",
+     "starter": "import csv\n\n\ndef totals_by_method(path):\n    pass",
+     "hints": [
+      "`csv.DictReader(fh)` yields one dict per row.",
+      "Add up with `totals.get(method, 0)` and convert the amount with `float`."
+     ],
+     "tests": [
+      {
+       "name": "payments.csv",
+       "code": "expect(totals_by_method('payments.csv'), {'card': 130000.0, 'cash': 45000.0, 'wallet': 15000.25}, \"totals_by_method('payments.csv')\")"
+      },
+      {
+       "name": "quoted value with a comma",
+       "code": "open('q.csv', 'w').write('payment_id,method,amount,status\\n1,\"card, online\",10,success\\n')\nexpect(totals_by_method('q.csv'), {'card, online': 10.0}, 'file with a quoted comma')"
+      },
+      {
+       "name": "header only",
+       "code": "open('h.csv', 'w').write('payment_id,method,amount,status\\n')\nexpect(totals_by_method('h.csv'), {}, 'file without rows')"
+      },
+      {
+       "name": "works for a different column order",
+       "code": "open('c.csv', 'w').write('status,amount,method\\nsuccess,5,cash\\n')\nexpect(totals_by_method('c.csv'), {'cash': 5.0}, 'other column order')"
+      }
+     ],
+     "solution": "import csv\n\n\ndef totals_by_method(path):\n    totals = {}\n    with open(path, newline=\"\", encoding=\"utf-8\") as fh:\n        for row in csv.DictReader(fh):\n            if row[\"status\"] == \"success\":\n                totals[row[\"method\"]] = totals.get(row[\"method\"], 0) + float(row[\"amount\"])\n    return {method: round(total, 2) for method, total in totals.items()}",
+     "explain": "`DictReader` uses the header for the keys, so your code does not depend on the column order. Every value arrives as a string; converting is your job. `with` closes the file even if a row raises an error.",
+     "files": {
+      "payments.csv": "payment_id,method,amount,status\n1,card,120000.50,success\n2,cash,45000,success\n3,card,80000,failed\n4,wallet,15000.25,success\n5,card,9999.50,success"
+     }
+    },
+    {
+     "id": "d05-p02",
+     "type": "python",
+     "title": "Write a report file",
+     "topic": "csv.DictWriter, encodings",
+     "brief": "Save a list of dicts as a CSV with a fixed column order.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "Write `save_report(rows, path, columns)`:\n\n- writes a header and one line per row, columns in the order given by `columns`\n- extra keys in a row are ignored, missing keys and `None` become an empty value\n- UTF-8, so that names like `Oʻzbekiston` survive\n- returns the number of data rows written\n\nValues that contain commas or quotes must be quoted correctly. Let the `csv` module do that.",
+     "starter": "import csv\n\n\ndef save_report(rows, path, columns):\n    pass",
+     "hints": [
+      "`csv.DictWriter(fh, fieldnames=columns, ...)` has options for extra and missing keys.",
+      "`extrasaction='ignore'` and `restval=''`.",
+      "Open the file with `newline=''` and `encoding='utf-8'`."
+     ],
+     "tests": [
+      {
+       "name": "header, order and count",
+       "code": "n = save_report([{'b': 2, 'a': 1}, {'a': 3, 'b': 4}], 'r1.csv', ['a', 'b'])\nexpect(n, 2, 'returned count')\nexpect(open('r1.csv', encoding='utf-8').read().replace('\\r\\n', '\\n'), 'a,b\\n1,2\\n3,4\\n', 'content of the file')"
+      },
+      {
+       "name": "extra, missing and None",
+       "code": "save_report([{'a': 1, 'x': 9}, {'a': None, 'b': 2}], 'r2.csv', ['a', 'b'])\nexpect(open('r2.csv', encoding='utf-8').read().split(), ['a,b', '1,', ',2'], 'lines of the file')"
+      },
+      {
+       "name": "commas and quotes",
+       "code": "save_report([{'a': 'x, y', 'b': 'say \"hi\"'}], 'r3.csv', ['a', 'b'])\nimport csv\nexpect(list(csv.reader(open('r3.csv', encoding='utf-8', newline=''))), [['a', 'b'], ['x, y', 'say \"hi\"']], 'the file read back')"
+      },
+      {
+       "name": "non-English text",
+       "code": "save_report([{'a': 'Oʻzbekiston'}], 'r4.csv', ['a'])\nexpect(open('r4.csv', encoding='utf-8').read().split(), ['a', 'Oʻzbekiston'], 'the file read as UTF-8')"
+      },
+      {
+       "name": "no rows still writes a header",
+       "code": "expect(save_report([], 'r5.csv', ['a', 'b']), 0, 'returned count')\nexpect(open('r5.csv', encoding='utf-8').read().strip(), 'a,b', 'content of the file')"
+      }
+     ],
+     "solution": "import csv\n\n\ndef save_report(rows, path, columns):\n    with open(path, \"w\", newline=\"\", encoding=\"utf-8\") as fh:\n        writer = csv.DictWriter(fh, fieldnames=columns, extrasaction=\"ignore\", restval=\"\")\n        writer.writeheader()\n        writer.writerows(rows)\n    return len(rows)",
+     "explain": "`extrasaction=\"ignore\"` drops unknown keys (the default raises an error) and `restval` fills missing ones; `None` is written as an empty value by itself. `newline=\"\"` leaves line endings to the csv module; without it, files written on Windows get an empty line after every row."
+    },
+    {
+     "id": "d05-p03",
+     "type": "python",
+     "kind": "fix",
+     "title": "Commas inside values",
+     "topic": "why split(',') is not a CSV parser",
+     "brief": "Fix a loader that breaks on quoted values.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "`load_products` worked with the test file and crashes on the real one, because product names contain commas:\n\n```\nid,name,price\n1,\"Kettle, 1.7 l\",189000\n```\n\nFix it. It must return a list of dicts with `id` (int), `name` (str) and `price` (int).",
+     "starter": "def load_products(path):\n    products = []\n    with open(path, encoding=\"utf-8\") as fh:\n        next(fh)\n        for line in fh:\n            id_, name, price = line.strip().split(\",\")\n            products.append({\"id\": int(id_), \"name\": name, \"price\": int(price)})\n    return products",
+     "hints": [
+      "Print the line that fails and count its commas.",
+      "Use `csv.DictReader` instead of splitting by hand."
+     ],
+     "tests": [
+      {
+       "name": "quoted name",
+       "code": "expect(load_products('products.csv'), [{'id': 1, 'name': 'Kettle, 1.7 l', 'price': 189000}, {'id': 2, 'name': 'Iron', 'price': 240000}], \"load_products('products.csv')\")"
+      },
+      {
+       "name": "quotes inside a name",
+       "code": "open('p2.csv', 'w', encoding='utf-8').write('id,name,price\\n3,\"Screen 27\"\"\",3100000\\n')\nexpect(load_products('p2.csv'), [{'id': 3, 'name': 'Screen 27\"', 'price': 3100000}], 'a name with a quote')"
+      },
+      {
+       "name": "header only",
+       "code": "open('p3.csv', 'w').write('id,name,price\\n')\nexpect(load_products('p3.csv'), [], 'file without rows')"
+      }
+     ],
+     "solution": "import csv\n\n\ndef load_products(path):\n    with open(path, newline=\"\", encoding=\"utf-8\") as fh:\n        return [\n            {\"id\": int(row[\"id\"]), \"name\": row[\"name\"], \"price\": int(row[\"price\"])}\n            for row in csv.DictReader(fh)\n        ]",
+     "explain": "CSV has rules for quotes, doubled quotes and even line breaks inside values. `split(\",\")` knows none of them. This bug often stays hidden until the first real customer name or address with a comma arrives.",
+     "files": {
+      "products.csv": "id,name,price\n1,\"Kettle, 1.7 l\",189000\n2,Iron,240000"
+     }
+    },
+    {
+     "id": "d05-p04",
+     "type": "python",
+     "title": "JSON Lines with bad rows",
+     "topic": "json.loads, error handling per line",
+     "brief": "Read a .jsonl file and report the lines that are broken.",
+     "minutes": 8,
+     "level": 2,
+     "drill": true,
+     "ticket": "Event files come as **JSON Lines**: one JSON object per line. Some lines are cut off.\n\nWrite `read_events(path)` that returns a tuple `(events, bad_lines)`:\n\n- `events`: the parsed objects, in order\n- `bad_lines`: numbers (starting at 1) of lines that are not valid JSON **or** are valid JSON but not an object, such as `42`\n- empty lines are skipped, but they still count for the line numbers",
+     "starter": "import json\n\n\ndef read_events(path):\n    pass",
+     "hints": [
+      "`enumerate(fh, start=1)` loops over lines with numbers.",
+      "Catch `json.JSONDecodeError` around `json.loads(line)` only.",
+      "Check `isinstance(event, dict)` afterwards."
+     ],
+     "tests": [
+      {
+       "name": "events.jsonl",
+       "code": "expect(read_events('events.jsonl'), ([{'id': 1, 'type': 'view'}, {'id': 3, 'type': 'cart', 'items': [5, 6]}], [2, 5]), \"read_events('events.jsonl')\")"
+      },
+      {
+       "name": "all good",
+       "code": "open('ok.jsonl', 'w').write('{\"a\": 1}\\n{\"a\": 2}')\nexpect(read_events('ok.jsonl'), ([{'a': 1}, {'a': 2}], []), 'file without errors')"
+      },
+      {
+       "name": "empty file",
+       "code": "open('empty.jsonl', 'w').write('')\nexpect(read_events('empty.jsonl'), ([], []), 'empty file')"
+      }
+     ],
+     "solution": "import json\n\n\ndef read_events(path):\n    events, bad_lines = [], []\n    with open(path, encoding=\"utf-8\") as fh:\n        for line_no, line in enumerate(fh, start=1):\n            if not line.strip():\n                continue\n            try:\n                event = json.loads(line)\n            except json.JSONDecodeError:\n                bad_lines.append(line_no)\n                continue\n            if isinstance(event, dict):\n                events.append(event)\n            else:\n                bad_lines.append(line_no)\n    return events, bad_lines",
+     "explain": "In JSON Lines each line stands alone, so one damaged line costs you one event, not the file. That is why logs and event streams use the format. Looping over the file handle reads line by line and keeps memory low, however large the file is.",
+     "files": {
+      "events.jsonl": "{\"id\": 1, \"type\": \"view\"}\n{\"id\": 2, \"type\": \"vi\n\n{\"id\": 3, \"type\": \"cart\", \"items\": [5, 6]}\n42"
+     }
+    },
+    {
+     "id": "d05-p05",
+     "type": "python",
+     "title": "Flatten a nested record",
+     "topic": "recursion, isinstance",
+     "brief": "Turn nested JSON into flat column names.",
+     "minutes": 9,
+     "level": 3,
+     "drill": true,
+     "ticket": "API answers are nested, tables are flat. Write `flatten(record, sep=\".\")`:\n\n```\nflatten({\"id\": 1, \"user\": {\"name\": \"Aziz\", \"address\": {\"city\": \"Tashkent\"}}, \"tags\": [\"a\", \"b\"]})\n->  {\"id\": 1, \"user.name\": \"Aziz\", \"user.address.city\": \"Tashkent\", \"tags\": [\"a\", \"b\"]}\n```\n\n- nested dicts are opened at any depth, keys joined with `sep`\n- lists and all other values stay as they are\n- an empty dict stays as an empty dict under its key",
+     "starter": "def flatten(record, sep=\".\"):\n    pass",
+     "hints": [
+      "For a nested dict, call `flatten` again and prefix each returned key.",
+      "Only open a dict when it is not empty."
+     ],
+     "tests": [
+      {
+       "name": "example",
+       "code": "expect(flatten({'id': 1, 'user': {'name': 'Aziz', 'address': {'city': 'Tashkent'}}, 'tags': ['a', 'b']}), {'id': 1, 'user.name': 'Aziz', 'user.address.city': 'Tashkent', 'tags': ['a', 'b']}, 'flatten(record)')"
+      },
+      {
+       "name": "other separator",
+       "code": "expect(flatten({'a': {'b': {'c': 1}}}, sep='_'), {'a_b_c': 1}, \"flatten(record, sep='_')\")"
+      },
+      {
+       "name": "already flat",
+       "code": "expect(flatten({'a': 1, 'b': None}), {'a': 1, 'b': None}, 'flat record')"
+      },
+      {
+       "name": "empty dict inside",
+       "code": "expect(flatten({'a': {}, 'b': 1}), {'a': {}, 'b': 1}, 'empty dict as a value')"
+      },
+      {
+       "name": "the input is not changed",
+       "code": "rec = {'a': {'b': 1}}\nflatten(rec)\nexpect(rec, {'a': {'b': 1}}, 'the input record')"
+      }
+     ],
+     "solution": "def flatten(record, sep=\".\"):\n    flat = {}\n    for key, value in record.items():\n        if isinstance(value, dict) and value:\n            for inner_key, inner_value in flatten(value, sep).items():\n                flat[f\"{key}{sep}{inner_key}\"] = inner_value\n        else:\n            flat[key] = value\n    return flat",
+     "explain": "The function calls itself for every nested dict and puts the parent key in front of the results. The base case is a value that is not a dict. `pandas.json_normalize` does the same job; writing it yourself once makes recursion familiar, and it is a common live-coding task."
+    },
+    {
+     "id": "d05-p06",
+     "type": "python",
+     "title": "Pick the newest file",
+     "topic": "pathlib, glob, parsing names",
+     "brief": "Find the latest daily export in a folder.",
+     "minutes": 7,
+     "level": 2,
+     "ticket": "A folder receives files named `orders_YYYYMMDD.csv`. Other files lie there too, including half-copied ones like `orders_20260614.csv.tmp`.\n\nWrite `newest_export(folder)` that returns the **name** of the export with the latest date, or `None` if there is no valid file. Only exact names count: `orders_` + 8 digits + `.csv`.",
+     "starter": "from pathlib import Path\n\n\ndef newest_export(folder):\n    pass",
+     "hints": [
+      "`Path(folder).iterdir()` lists the entries; `.name` is the file name.",
+      "`re.fullmatch(r'orders_\\d{8}\\.csv', name)` accepts only exact names.",
+      "`max(names, default=None)`"
+     ],
+     "tests": [
+      {
+       "name": "latest date wins",
+       "code": "from pathlib import Path\nPath('in1').mkdir(exist_ok=True)\nfor n in ['orders_20260612.csv', 'orders_20260613.csv', 'orders_20251231.csv']: (Path('in1') / n).write_text('')\nexpect(newest_export('in1'), 'orders_20260613.csv', \"newest_export('in1')\")"
+      },
+      {
+       "name": "other files are ignored",
+       "code": "from pathlib import Path\nPath('in2').mkdir(exist_ok=True)\nfor n in ['orders_20260601.csv', 'orders_20260614.csv.tmp', 'orders_latest.csv', 'payments_20260630.csv', 'orders_2026061.csv']: (Path('in2') / n).write_text('')\nexpect(newest_export('in2'), 'orders_20260601.csv', \"newest_export('in2')\")"
+      },
+      {
+       "name": "empty folder",
+       "code": "from pathlib import Path\nPath('in3').mkdir(exist_ok=True)\nexpect(newest_export('in3'), None, \"newest_export('in3')\")"
+      },
+      {
+       "name": "accepts a Path object",
+       "code": "from pathlib import Path\nPath('in4').mkdir(exist_ok=True)\n(Path('in4') / 'orders_20260101.csv').write_text('')\nexpect(newest_export(Path('in4')), 'orders_20260101.csv', 'newest_export(Path(...))')"
+      }
+     ],
+     "solution": "import re\nfrom pathlib import Path\n\n\ndef newest_export(folder):\n    names = [p.name for p in Path(folder).iterdir()\n             if re.fullmatch(r\"orders_\\d{8}\\.csv\", p.name)]\n    return max(names, default=None)",
+     "explain": "`YYYYMMDD` has a fixed width, so the names sort correctly as text and `max` finds the latest date. That is the reason to insist on this format in file names. `fullmatch` rejects the `.tmp` file, and `default=None` handles the empty case without an extra `if`."
+    },
+    {
+     "id": "d05-p07",
+     "type": "python",
+     "title": "All or nothing",
+     "topic": "context managers",
+     "brief": "Write a file so that readers never see a half-finished version.",
+     "minutes": 10,
+     "level": 3,
+     "ticket": "If a job crashes while writing `report.csv`, the next step may read half a file. The cure: write to a temporary file and rename it at the end.\n\nWrite a context manager `atomic_write(path)`:\n\n```\nwith atomic_write(\"report.txt\") as fh:\n    fh.write(\"done\")\n```\n\n- inside the block, everything goes to `path + \".tmp\"`\n- if the block finishes, the temporary file replaces `path`\n- if the block raises an exception, the old `path` stays as it was, the temporary file is removed, and the exception is passed on",
+     "starter": "import os\nfrom contextlib import contextmanager\n\n\n@contextmanager\ndef atomic_write(path):\n    yield",
+     "hints": [
+      "Open the temporary file, `yield` the handle, then close and rename.",
+      "Put the `yield` in a `try`; on an exception close, delete the temporary file and `raise`.",
+      "`os.replace(tmp, path)` overwrites an existing target."
+     ],
+     "tests": [
+      {
+       "name": "writes the file",
+       "code": "with atomic_write('a.txt') as fh:\n    fh.write('done')\nexpect(open('a.txt', encoding='utf-8').read(), 'done', 'content of a.txt')\nimport os\nexpect(os.path.exists('a.txt.tmp'), False, 'does a.txt.tmp still exist')"
+      },
+      {
+       "name": "replaces an existing file",
+       "code": "open('b.txt', 'w').write('old')\nwith atomic_write('b.txt') as fh:\n    fh.write('new')\nexpect(open('b.txt', encoding='utf-8').read(), 'new', 'content of b.txt')"
+      },
+      {
+       "name": "a crash keeps the old version",
+       "code": "import os\nopen('c.txt', 'w').write('old')\ntry:\n    with atomic_write('c.txt') as fh:\n        fh.write('half')\n        raise RuntimeError('power cut')\nexcept RuntimeError:\n    pass\nelse:\n    raise AssertionError('the exception was swallowed')\nexpect(open('c.txt', encoding='utf-8').read(), 'old', 'content of c.txt')\nexpect(os.path.exists('c.txt.tmp'), False, 'does c.txt.tmp still exist')"
+      },
+      {
+       "name": "nothing is visible before the end",
+       "code": "import os\nwith atomic_write('d.txt') as fh:\n    fh.write('x')\n    expect(os.path.exists('d.txt'), False, 'does d.txt exist inside the block')"
+      }
+     ],
+     "solution": "import os\nfrom contextlib import contextmanager\n\n\n@contextmanager\ndef atomic_write(path):\n    tmp = f\"{path}.tmp\"\n    fh = open(tmp, \"w\", encoding=\"utf-8\", newline=\"\")\n    try:\n        yield fh\n    except BaseException:\n        fh.close()\n        os.remove(tmp)\n        raise\n    fh.close()\n    os.replace(tmp, path)",
+     "explain": "Everything before `yield` runs when the block starts, everything after it when the block ends. An exception inside the block appears at the `yield`, so the `try` around it decides what happens. `os.replace` swaps the file in one step. Serious pipelines write their output this way."
+    },
+    {
+     "id": "d05-q02",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "python",
+     "title": "What ends up in the text?",
+     "topic": "json and file modes",
+     "minutes": 3,
+     "ticket": "```python\nimport json\nprint(json.dumps({\"id\": 7, \"ok\": True, \"note\": None, \"ids\": (1, 2)}))\n```",
+     "questions": [
+      {
+       "prompt": "What is printed?",
+       "type": "choice",
+       "options": [
+        "{\"id\": 7, \"ok\": true, \"note\": null, \"ids\": [1, 2]}",
+        "{'id': 7, 'ok': True, 'note': None, 'ids': (1, 2)}",
+        "TypeError: tuple is not JSON serializable"
+       ],
+       "answer": 0,
+       "explain": "JSON has its own words: `true`, `false`, `null`, double quotes, and only arrays. A tuple becomes an array, so it comes back as a list."
+      },
+      {
+       "prompt": "`report.csv` has 500 lines. What happens at `open(\"report.csv\", \"w\")`, before you write anything?",
+       "type": "choice",
+       "options": [
+        "The file is emptied immediately",
+        "Nothing until the first write",
+        "New text is added at the end"
+       ],
+       "answer": 0,
+       "explain": "Mode `w` truncates on opening. That is why a job that crashes right after opening leaves an empty file behind, and why the atomic write exists."
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "talk",
+   "title": "Say it out loud",
+   "tasks": [
+    {
+     "id": "d05-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 6,
+     "ticket": "Three questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "What is the difference between ROW_NUMBER, RANK and DENSE_RANK?",
+       "a": "All three number rows inside a partition by an ORDER BY. They differ on ties. For the values 50, 40, 40, 30: `ROW_NUMBER` gives 1, 2, 3, 4; `RANK` gives 1, 2, 2, 4 with a gap; `DENSE_RANK` gives 1, 2, 2, 3 without a gap.\n\nI use `ROW_NUMBER` for exactly one row per group and for removing duplicates, and `DENSE_RANK` for questions like \"the third highest salary\".",
+       "topic": "window functions"
+      },
+      {
+       "q": "How do you remove duplicate rows from a table and keep the latest version?",
+       "a": "I decide what identifies a record and which copy is the best. Then `ROW_NUMBER() OVER (PARTITION BY business_key ORDER BY updated_at DESC, id DESC)` numbers the copies, and I keep number 1.\n\nIn SQL Server I can even delete through the CTE: `WITH d AS (SELECT ..., ROW_NUMBER() ... AS rn FROM t) DELETE FROM d WHERE rn > 1`. Before deleting, I look at the duplicates and find out where they come from.",
+       "topic": "deduplication"
+      },
+      {
+       "q": "What is the difference between GROUP BY and PARTITION BY?",
+       "a": "`GROUP BY` collapses each group into one row, so the detail is gone. `PARTITION BY` is part of a window function: it defines the group for the calculation, but every original row stays and gets the result as an extra column.\n\nThat is why a window function can compare a row with its group in one pass, for example a salary with the department average.",
+       "topic": "window functions"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "boss",
+   "title": "Tickets of the day",
+   "intro": "Two longer tickets that combine everything from today.",
+   "tasks": [
+    {
+     "id": "d05-b01",
+     "type": "sql",
+     "title": "Best customer of every region",
+     "topic": "aggregate first, then rank",
+     "brief": "The top two customers per region with their share of the region's revenue.",
+     "minutes": 17,
+     "level": 3,
+     "ticket": "For every region where customers live, find the **two customers with the highest delivered revenue in 2025**:\n\n- `region_name`\n- `place`: 1 or 2 (equal revenue: lower `customer_id` first)\n- `customer_id`\n- `revenue`: line totals of delivered orders placed in 2025\n- `region_share_pct`: this customer's share of the delivered 2025 revenue of **all customers of the region**, rounded to 1 decimal\n\nSorted by `region_name`, then `place`.",
+     "starter": "-- Your query",
+     "hints": [
+      "Step 1: revenue per customer, with the region.",
+      "Step 2: `ROW_NUMBER` and `SUM(revenue) OVER (PARTITION BY region_id)` in the same CTE.",
+      "Step 3: filter on the place and join the region name."
+     ],
+     "solution": "WITH customer_revenue AS (\n    SELECT c.region_id, c.customer_id,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    JOIN core.customers AS c ON c.customer_id = o.customer_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20250101'\n      AND o.order_date <  '20260101'\n    GROUP BY c.region_id, c.customer_id\n),\nranked AS (\n    SELECT region_id, customer_id, revenue,\n           ROW_NUMBER() OVER (PARTITION BY region_id ORDER BY revenue DESC, customer_id) AS place,\n           SUM(revenue) OVER (PARTITION BY region_id) AS region_revenue\n    FROM customer_revenue\n)\nSELECT r.region_name,\n       x.place,\n       x.customer_id,\n       x.revenue,\n       CAST(ROUND(100.0 * x.revenue / x.region_revenue, 1) AS DECIMAL(5,1)) AS region_share_pct\nFROM ranked AS x\nJOIN core.regions AS r ON r.region_id = x.region_id\nWHERE x.place <= 2\nORDER BY r.region_name, x.place;",
+     "explain": "Aggregate to one row per customer, then let two window functions work on that small result: one for the place, one for the region total. The total must be calculated **before** the `place <= 2` filter, otherwise the share would be based on two customers only.",
+     "pg": "Identical in PostgreSQL.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d05-b02",
+     "type": "python",
+     "title": "From a folder of files to one summary",
+     "topic": "pathlib, csv, json together",
+     "brief": "Merge daily CSV files, skip bad rows, write a JSON summary.",
+     "minutes": 20,
+     "level": 3,
+     "ticket": "Every night a folder fills with daily sales files `sales_YYYY-MM-DD.csv`:\n\n```\nsku,qty,price\nA-1,2,15000\n```\n\nWrite `build_summary(in_dir, out_path)`:\n\n- process all files whose name matches `sales_*.csv`, in name order; ignore other files\n- a row is **bad** if `sku` is empty, `qty` is not a positive whole number, or `price` is not a number of 0 or more. Count it and skip it\n- write a JSON file (UTF-8) to `out_path` and also return the same dict:\n\n```\n{\n  \"files\": 2,\n  \"rows\": 5,                                   good rows\n  \"bad_rows\": 1,\n  \"revenue\": 105000.0,                         sum of qty * price, 2 decimals\n  \"by_day\": {\"2026-06-01\": 30000.0, ...},      revenue per file date, every file appears\n  \"top_sku\": \"A-1\"                             highest revenue; ties: alphabetical; null without rows\n}\n```\n\nCreate the folder of `out_path` if it does not exist.",
+     "starter": "import csv\nimport json\nfrom pathlib import Path\n\n\ndef build_summary(in_dir, out_path):\n    pass",
+     "hints": [
+      "Put the row checks into a helper that raises `ValueError` for a bad row. `int('1.5')` already raises one.",
+      "`path.stem` is the name without `.csv`; remove the `sales_` part to get the date.",
+      "`Path(out_path).parent.mkdir(parents=True, exist_ok=True)`"
+     ],
+     "tests": [
+      {
+       "name": "two files, one bad row",
+       "code": "from pathlib import Path\nimport json\nd = Path('s1'); d.mkdir(exist_ok=True)\n(d / 'sales_2026-06-01.csv').write_text('sku,qty,price\\nA-1,2,15000\\nB-2,1,20000\\n')\n(d / 'sales_2026-06-02.csv').write_text('sku,qty,price\\nA-1,1,15000\\nC-3,x,10\\n')\n(d / 'notes.txt').write_text('hello')\nr = build_summary('s1', 'out1/summary.json')\nexpect(r, {'files': 2, 'rows': 3, 'bad_rows': 1, 'revenue': 65000.0, 'by_day': {'2026-06-01': 50000.0, '2026-06-02': 15000.0}, 'top_sku': 'A-1'}, 'returned dict')\nexpect(json.loads(Path('out1/summary.json').read_text(encoding='utf-8')), r, 'the JSON file')"
+      },
+      {
+       "name": "all kinds of bad rows",
+       "code": "from pathlib import Path\nd = Path('s2'); d.mkdir(exist_ok=True)\n(d / 'sales_2026-06-03.csv').write_text('sku,qty,price\\n,1,10\\nA,0,10\\nA,-1,10\\nA,1.5,10\\nA,1,abc\\nA,1,-5\\nA,1,\\nA,1,0\\n')\nr = build_summary('s2', 's2out.json')\nexpect((r['rows'], r['bad_rows']), (1, 7), '(rows, bad_rows)')"
+      },
+      {
+       "name": "tie for the top product",
+       "code": "from pathlib import Path\nd = Path('s3'); d.mkdir(exist_ok=True)\n(d / 'sales_2026-06-04.csv').write_text('sku,qty,price\\nZ,1,100\\nB,2,50\\n')\nexpect(build_summary('s3', 's3out.json')['top_sku'], 'B', 'top_sku')"
+      },
+      {
+       "name": "empty folder",
+       "code": "from pathlib import Path\nimport json\nPath('s4').mkdir(exist_ok=True)\nr = build_summary('s4', 'deep/er/out.json')\nexpect(r, {'files': 0, 'rows': 0, 'bad_rows': 0, 'revenue': 0, 'by_day': {}, 'top_sku': None}, 'summary of an empty folder')\nexpect(Path('deep/er/out.json').exists(), True, 'does the file exist')"
+      },
+      {
+       "name": "a file with only bad rows still counts as a day",
+       "code": "from pathlib import Path\nd = Path('s5'); d.mkdir(exist_ok=True)\n(d / 'sales_2026-06-05.csv').write_text('sku,qty,price\\nA,x,1\\n')\nexpect(build_summary('s5', 's5out.json')['by_day'], {'2026-06-05': 0}, 'by_day')"
+      }
+     ],
+     "solution": "import csv\nimport json\nfrom pathlib import Path\n\n\ndef parse_row(row):\n    sku = (row[\"sku\"] or \"\").strip()\n    qty, price = int(row[\"qty\"]), float(row[\"price\"])\n    if not sku or qty <= 0 or price < 0:\n        raise ValueError(\"bad row\")\n    return sku, qty * price\n\n\ndef build_summary(in_dir, out_path):\n    files = sorted(Path(in_dir).glob(\"sales_*.csv\"))\n    rows = bad_rows = 0\n    by_day, by_sku = {}, {}\n    for path in files:\n        day = path.stem.removeprefix(\"sales_\")\n        by_day.setdefault(day, 0)\n        with open(path, newline=\"\", encoding=\"utf-8\") as fh:\n            for row in csv.DictReader(fh):\n                try:\n                    sku, value = parse_row(row)\n                except (ValueError, TypeError):\n                    bad_rows += 1\n                    continue\n                rows += 1\n                by_day[day] += value\n                by_sku[sku] = by_sku.get(sku, 0) + value\n    summary = {\n        \"files\": len(files),\n        \"rows\": rows,\n        \"bad_rows\": bad_rows,\n        \"revenue\": round(sum(by_day.values()), 2),\n        \"by_day\": {day: round(value, 2) for day, value in by_day.items()},\n        \"top_sku\": min(by_sku, key=lambda sku: (-by_sku[sku], sku)) if by_sku else None,\n    }\n    out = Path(out_path)\n    out.parent.mkdir(parents=True, exist_ok=True)\n    out.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding=\"utf-8\")\n    return summary",
+     "explain": "The row rules live in `parse_row`, which either returns clean values or raises. The loop only counts. `min` with the key `(-revenue, sku)` finds the highest revenue and, among equals, the first name in the alphabet. This is a complete small batch job: read, validate, aggregate, write."
+    }
+   ]
+  }
+ ]
+}

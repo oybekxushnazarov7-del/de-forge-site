@@ -6,7 +6,7 @@
   const DEFAULT_DAY_MIN = 240;
 
   /* =====================================================================  COURSE  */
-  const C = (DF.course = { index: null, days: [], tasksOfDay: {}, allTasks: [], byId: {}, dayOf: {}, dayById: {} });
+  const C = (DF.course = { index: null, days: [], tasksOfDay: {}, allTasks: [], byId: {}, dayOf: {}, dayById: {}, secOf: {} });
 
   async function fetchJson(url) {
     const res = await fetch(url, { cache: "no-cache" });
@@ -35,6 +35,7 @@
           list.push(t);
           C.byId[t.id] = t;
           C.dayOf[t.id] = day;
+          C.secOf[t.id] = sec;
         });
       });
       C.tasksOfDay[day.id] = list;
@@ -49,7 +50,7 @@
   P.status = function (t) {
     const d = S.get(t.id);
     if (d.st === "solved") return t.drill && !(d.rev && d.rev.done) ? "forged" : "tempered";
-    return d.code || d.tries ? "started" : "new";
+    return d.code || d.tries || d.q || d.cards ? "started" : "new";
   };
   P.isSolved = (t) => S.get(t.id).st === "solved";
   P.dayStats = function (day) {
@@ -97,7 +98,10 @@
     const daily = st.daily || 4;
     if (!st.start) return { started: false, daily, doneH: tot.doneMin / 60, totalH: tot.totalMin / 60 };
     const dayNo = Math.max(1, DF.daysBetween(st.start, DF.ymd()) + 1);
-    const target = Math.min(tot.totalMin / 60, dayNo * daily);            // where the plan wants you by tonight
+    /* four hours a day are one plan day: its new tasks plus the reviews that are due. Other daily hours stretch or shorten the plan. */
+    let left = (dayNo * daily) / 4, min = 0;
+    C.days.forEach((day) => { if (day.n === 0) { min += day.minutes; return; } const part = Math.max(0, Math.min(1, left)); min += day.minutes * part; left -= part; });
+    const target = Math.min(tot.totalMin, min) / 60;                       // where the plan wants you by tonight
     return { started: true, daily, dayNo, start: st.start, doneH: tot.doneMin / 60, totalH: tot.totalMin / 60, target, delta: tot.doneMin / 60 - target };
   };
   /* called when a check passes */
@@ -158,7 +162,7 @@
       h("header", { class: "top" },
         h("a", { href: "#/", class: "brand" }, h("span", { class: "brand-mark", "aria-hidden": "true" }), "DE Forge"),
         h("nav", { "aria-label": "Main" },
-          link("#/", "Today", "home"), link("#/review", "Review", "review", due || null), link("#/tables", "Tables", "tables"),
+          link("#/", "Today", "home"), link("#/review", "Review", "review", due || null), link("#/bank", "Interview bank", "bank"), link("#/tables", "Tables", "tables"),
           link("#/check", "System check", "check"), link("#/settings", "Settings", "settings")),
         h("div", { class: "top-right" },
           h("span", { class: "sync " + S.sync.state + (S.mode === "local" ? " local" : ""), id: "syncdot", title: S.sync.error || "" }, syncLabel),
@@ -202,6 +206,7 @@
       if (parts[0] === "day" && C.dayById[parts[1]]) return mount(shell("home", V.day(C.dayById[parts[1]])));
       if (parts[0] === "task" && C.byId[parts[1]]) return mount(shell(q.review ? "review" : "home", V.task(C.byId[parts[1]], q)));
       if (parts[0] === "review") return mount(shell("review", V.review()));
+      if (parts[0] === "bank") return mount(shell("bank", V.bank()));
       if (parts[0] === "tables") return mount(shell("tables", V.tables()));
       if (parts[0] === "check") return mount(shell("check", V.check()));
       if (parts[0] === "settings") return mount(shell("settings", V.settings()));
@@ -294,7 +299,7 @@
     if (!pace.started) paceText = "The clock starts when you solve your first task.";
     else if (pace.doneH >= pace.totalH - 0.01) paceText = "The whole plan is done.";
     else if (pace.delta >= 0) paceText = "Today's target is met" + (pace.delta >= 0.3 ? ", and you are " + pace.delta.toFixed(1) + " h ahead." : ".");
-    else paceText = (-pace.delta).toFixed(1) + " h to go to reach today's target of " + pace.target.toFixed(0) + " h.";
+    else paceText = (-pace.delta).toFixed(1) + " h of tasks to go to reach today's target.";
     cards.push(h("section", { class: "panel" },
       h("p", { class: "kicker" }, "Pace"),
       h("h2", null, pace.doneH.toFixed(1) + " of " + Math.round(pace.totalH) + " hours"),
@@ -327,18 +332,20 @@
     const st = P.dayStats(day);
     const sections = (day.data ? day.data.sections : []).map((sec) => {
       const cheat = sec.cheat ? h("details", { class: "cheat" }, h("summary", null, "Cheat card: the syntax you will need"), h("div", { class: "md", html: DF.md(sec.cheat) })) : null;
-      return h("section", { class: "panel" },
+      const exam = !!sec.exam, locked = exam && DF.exam.state(day, sec).status === "idle";
+      return h("section", { class: "panel" + (exam ? " exam" : "") },
         h("h2", null, sec.title), sec.intro ? h("p", { class: "muted" }, sec.intro) : null, cheat,
+        exam ? DF.exam.panel(day, sec) : null,
         h("div", { class: "task-list" }, sec.tasks.map((t) => {
           const d = S.get(t.id), status = P.status(t);
           const dueNow = t.drill && d.rev && !d.rev.done && d.rev.due <= DF.ymd();
-          return h("a", { class: "task-row", href: "#/task/" + t.id + (dueNow ? "?review=1" : "") },
+          const inner = [
             glyph(status),
             h("span", { class: "task-title" }, t.title, t.optional ? h("em", null, " optional") : null),
             dueNow ? h("span", { class: "chip hot" }, "Review due") : null,
-            t.drill ? h("span", { class: "chip" }, "Drill") : null,
-            h("span", { class: "chip " + t.type }, t.type === "sql" ? "SQL" : t.type === "python" ? "Python" : "Setup"),
-            h("span", { class: "mins" }, (t.minutes || 5) + " min"));
+            DF.chips(t),
+            h("span", { class: "mins" }, (t.minutes || 5) + " min")];
+          return locked ? h("div", { class: "task-row locked" }, inner) : h("a", { class: "task-row", href: "#/task/" + t.id + (dueNow ? "?review=1" : "") }, inner);
         })));
     });
     return h("div", { class: "day" },
@@ -350,7 +357,7 @@
       h("div", { class: "day-foot" },
         h("button", {
           class: "btn danger ghost",
-          onclick: () => { if (confirm("Reset " + (day.n === 0 ? "the setup tasks" : "day " + day.n) + "? Your code and progress for these " + st.total + " tasks will be cleared on every device.")) { P.resetTasks(C.tasksOfDay[day.id]); DF.toast("Day reset", "ok"); render(); } },
+          onclick: () => { if (confirm("Reset " + (day.n === 0 ? "the setup tasks" : "day " + day.n) + "? Your code and progress for these " + st.total + " tasks will be cleared on every device.")) { P.resetTasks(C.tasksOfDay[day.id]); S.clear(["__exam_" + day.id]); DF.toast("Day reset", "ok"); render(); } },
         }, "Reset this day")));
   };
 

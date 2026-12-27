@@ -1,0 +1,328 @@
+{
+ "id": "d14",
+ "title": "Junior final",
+ "intro": "Two weeks ago you had forgotten almost everything. Today you prove what you can do: a timed mock interview, then a complete pipeline on your own. Rest a little before the exam, and take it like a real one.",
+ "sections": [
+  {
+   "id": "talk",
+   "title": "Before the interview",
+   "cheat": "**How a technical interview usually runs (60 to 90 minutes)**\n\n1. Introduction: who you are, in two minutes.\n2. Questions about your experience and one project in depth.\n3. SQL live: two or three queries, from easy to hard, on a shared screen.\n4. Python live: one or two small functions.\n5. Theory: joins, indexes, transactions, ETL. You have the cards for that.\n6. Your questions for them.\n\n**Your two-minute introduction, in four sentences**\n\n- \"I am a data engineer. During the last months I worked as an intern with SQL Server and Python on projects for clients in the US.\"\n- \"My tasks were ...\" Name two or three concrete results with numbers.\n- \"In my own time I built ...\" Show your GitHub repository with the daily commits and the two projects.\n- \"I am looking for a team where I can ...\" Connect it with the company.\n\n**During live coding**\n\n- Repeat the task in your own words and ask about ties, NULLs, duplicates and time zones. Every question shows experience.\n- Start with the simplest version that works, then improve it. Speak while you think.\n- When you are stuck, say what you know, what you do not know, and how you would find out.\n- Check the result yourself before you say \"done\": row count, one example by hand, edge cases.",
+   "tasks": [
+    {
+     "id": "d14-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 10,
+     "ticket": "Four questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "Tell me about yourself.",
+       "a": "Two minutes, four parts: who you are professionally, what you did with concrete results, what you build in your free time, and why you are here.\n\nPractise it aloud until it sounds natural. Leave out your whole life story; every sentence should be a reason to invite you to the next round.",
+       "topic": "behavioural"
+      },
+      {
+       "q": "Tell me about a data project you built.",
+       "a": "Use the structure problem, data, solution, result. For the pipeline from this course: \"Daily sales files with errors had to reach the database reliably. My Python script validates every row, loads each file in one transaction, writes rejects with reasons and a log, and can be started twice without damage.\"\n\nThen name one difficulty and how you solved it. Interviewers dig deeper exactly there, so choose something you know well.",
+       "topic": "behavioural"
+      },
+      {
+       "q": "What would you do if two reports show different revenue for the same month?",
+       "a": "First compare the definitions: date of order or of payment, with or without cancelled orders, delivery fees, returns, time zone. That explains most cases.\n\nThen reconcile step by step: totals per day, find the first day that differs, compare the order ids with `EXCEPT` in both directions, and look at single orders. At the end, I write down one agreed definition and build a check so that it does not come back.",
+       "topic": "case"
+      },
+      {
+       "q": "Do you have any questions for us?",
+       "a": "Always yes. Good ones: What does a typical day of the team look like? Which tools and databases do you use, and what do you want to change? How do you review code? What should the new colleague have achieved after three months? What is the biggest data problem right now?\n\nQuestions about salary and holidays belong to the end or to the recruiter.",
+       "topic": "behavioural"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "exam",
+   "title": "Junior final exam",
+   "exam": {
+    "minutes": 110,
+    "pass": 70
+   },
+   "intro": "Seven tasks in 110 minutes: four SQL, three Python. 70% is the bar, so five solved tasks are enough. Read all tasks first, begin with the easiest ones, and give yourself 15 minutes per task.",
+   "tasks": [
+    {
+     "id": "d14-e01",
+     "type": "sql",
+     "title": "Sleeping sellers",
+     "topic": "exam",
+     "brief": "Sellers whose last delivered sale is long ago.",
+     "minutes": 13,
+     "level": 2,
+     "ticket": "Partner management wants to call sellers that have **stopped selling**. Return sellers that\n\n- have at least **one active product**, and\n- had **no** delivered sale (order item in a `delivered` order) with `order_date` on or after **2026-06-01**\n\nColumns:\n\n- `seller_name`\n- `active_products`: number of active products\n- `last_sale`: date (without time) of their latest delivered sale ever, NULL if there was none\n- sorted by `last_sale` from old to new with NULL first (the default), then `seller_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "One CTE for the last delivered sale per seller, one for the number of active products.",
+      "Sellers without any sale have NULL. Do not lose them in WHERE."
+     ],
+     "solution": "WITH sales AS (\n    SELECT p.seller_id, MAX(o.order_date) AS last_sale\n    FROM market.order_items AS oi\n    JOIN market.orders AS o ON o.order_id = oi.order_id\n    JOIN market.products AS p ON p.product_id = oi.product_id\n    WHERE o.status = 'delivered'\n    GROUP BY p.seller_id\n),\ncatalogue AS (\n    SELECT seller_id, COUNT(*) AS active_products\n    FROM market.products\n    WHERE is_active = 1\n    GROUP BY seller_id\n)\nSELECT s.seller_name,\n       c.active_products,\n       CAST(x.last_sale AS DATE) AS last_sale\nFROM market.sellers AS s\nJOIN catalogue AS c ON c.seller_id = s.seller_id\nLEFT JOIN sales AS x ON x.seller_id = s.seller_id\nWHERE x.last_sale IS NULL\n   OR x.last_sale < '20260601'\nORDER BY last_sale, s.seller_name;",
+     "explain": "Two independent facts about a seller, two CTEs with one row per seller, then a join. The LEFT JOIN together with `IS NULL OR <` keeps sellers that never sold anything. Counting active products after a join to the sales would have multiplied them.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d14-e02",
+     "type": "sql",
+     "title": "Zones against last month",
+     "topic": "exam",
+     "brief": "Monthly revenue per zone with the change against the previous month.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "For **delivered** orders placed in **2026**, per macro zone of the **delivery region** and month:\n\n- `macro_zone`, `month_no`\n- `revenue`: sum of `quantity * unit_price * (100 - discount_pct) / 100`\n- `prev_revenue`: revenue of the same zone in the previous month, NULL for January\n- `zone_rank`: rank of the zone within the month by revenue, 1 = highest (use `RANK`)\n- sorted by `macro_zone`, then `month_no`",
+     "starter": "-- Your query",
+     "hints": [
+      "Aggregate to one row per zone and month first.",
+      "`LAG` is partitioned by zone, `RANK` by month."
+     ],
+     "solution": "WITH monthly AS (\n    SELECT r.macro_zone,\n           MONTH(o.order_date) AS month_no,\n           SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS revenue\n    FROM market.orders AS o\n    JOIN market.order_items AS oi ON oi.order_id = o.order_id\n    JOIN core.regions AS r ON r.region_id = o.delivery_region_id\n    WHERE o.status = 'delivered'\n      AND o.order_date >= '20260101'\n    GROUP BY r.macro_zone, MONTH(o.order_date)\n)\nSELECT macro_zone,\n       month_no,\n       revenue,\n       LAG(revenue) OVER (PARTITION BY macro_zone ORDER BY month_no) AS prev_revenue,\n       RANK() OVER (PARTITION BY month_no ORDER BY revenue DESC) AS zone_rank\nFROM monthly\nORDER BY macro_zone, month_no;",
+     "explain": "Two windows over the same small result: one partitioned by zone and ordered by month, the other the other way round. If you can explain why these partitions differ, you have understood window functions.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d14-e03",
+     "type": "sql",
+     "title": "Longest silence",
+     "topic": "exam",
+     "brief": "The longest gap between orders per region.",
+     "minutes": 14,
+     "level": 3,
+     "ticket": "For each delivery region, find the **longest gap** between two consecutive order **days** in **2026** (days without time; several orders on one day count once).\n\n- `region_name`\n- `gap_start`: the last order day before the gap\n- `gap_end`: the first order day after it\n- `gap_days`: difference in days\n- one row per region; if several gaps are equally long, take the **latest** one\n- sorted by `gap_days` from high to low, then `region_name`",
+     "starter": "-- Your query",
+     "hints": [
+      "Reduce to distinct days per region.",
+      "`LEAD(d)` gives the next order day.",
+      "`ROW_NUMBER` with the gap and the date as sort order."
+     ],
+     "solution": "WITH order_days AS (\n    SELECT DISTINCT delivery_region_id, CAST(order_date AS DATE) AS d\n    FROM market.orders\n    WHERE order_date >= '20260101'\n),\ngaps AS (\n    SELECT delivery_region_id, d AS gap_start,\n           LEAD(d) OVER (PARTITION BY delivery_region_id ORDER BY d) AS gap_end\n    FROM order_days\n),\nranked AS (\n    SELECT delivery_region_id, gap_start, gap_end,\n           DATEDIFF(DAY, gap_start, gap_end) AS gap_days,\n           ROW_NUMBER() OVER (PARTITION BY delivery_region_id\n                              ORDER BY DATEDIFF(DAY, gap_start, gap_end) DESC, gap_start DESC) AS rn\n    FROM gaps\n    WHERE gap_end IS NOT NULL\n)\nSELECT r.region_name, x.gap_start, x.gap_end, x.gap_days\nFROM ranked AS x\nJOIN core.regions AS r ON r.region_id = x.delivery_region_id\nWHERE x.rn = 1\nORDER BY x.gap_days DESC, r.region_name;",
+     "explain": "Distinct days, `LEAD` for the next day, difference, best one per group: four known steps in a row. Hard interview questions are usually chains of simple ones.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d14-e04",
+     "type": "sql",
+     "title": "Apply the corrections",
+     "topic": "exam",
+     "brief": "Update and insert from a correction table.",
+     "minutes": 13,
+     "level": 2,
+     "ticket": "`#customers (customer_id, phone, region_id)` is the current table, `#fixes (fix_id, customer_id, phone, region_id)` contains corrections. For the same customer there may be several corrections; the one with the **highest `fix_id`** counts.\n\nWrite a script that\n\n- updates existing customers. A NULL in a correction means \"no change\" for this column\n- inserts customers that do not exist yet",
+     "starter": "-- your script",
+     "hints": [
+      "First reduce the corrections to one row per customer.",
+      "`SET phone = ISNULL(l.phone, c.phone)`"
+     ],
+     "solution": "SELECT customer_id, phone, region_id\nINTO #latest\nFROM (SELECT customer_id, phone, region_id,\n             ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY fix_id DESC) AS rn\n      FROM #fixes) AS x\nWHERE rn = 1;\n\nUPDATE c\nSET c.phone = ISNULL(l.phone, c.phone),\n    c.region_id = ISNULL(l.region_id, c.region_id)\nFROM #customers AS c\nJOIN #latest AS l ON l.customer_id = c.customer_id;\n\nINSERT INTO #customers (customer_id, phone, region_id)\nSELECT l.customer_id, l.phone, l.region_id\nFROM #latest AS l\nWHERE NOT EXISTS (SELECT 1 FROM #customers AS c WHERE c.customer_id = l.customer_id);",
+     "explain": "Deduplicate, update, insert: day 8 in ten lines. `ISNULL(new, old)` implements \"NULL means no change\". A `MERGE` does the same in one statement.",
+     "check": {
+      "kind": "state",
+      "verify": "SELECT customer_id, phone, region_id FROM #customers ORDER BY customer_id;",
+      "setup": "CREATE TABLE #customers (customer_id INT NOT NULL PRIMARY KEY, phone VARCHAR(20) NULL, region_id INT NULL);\nINSERT INTO #customers (customer_id, phone, region_id) VALUES (1, '+998901111111', 1), (2, '+998902222222', 2), (3, NULL, 3), (4, '+998904444444', 4);\nCREATE TABLE #fixes (fix_id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, phone VARCHAR(20) NULL, region_id INT NULL);\nINSERT INTO #fixes (fix_id, customer_id, phone, region_id)\nVALUES (10, 1, '+998901010101', NULL), (11, 2, '+998900000000', 9), (12, 2, NULL, 6), (13, 3, '+998903333333', 5), (14, 8, '+998908888888', 7), (15, 8, '+998908080808', 7);",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d14-e05",
+     "type": "python",
+     "title": "Top spenders from a messy log",
+     "topic": "exam",
+     "brief": "Parsing, validation, aggregation, sorting.",
+     "minutes": 14,
+     "level": 2,
+     "ticket": "Lines look like `2026-06-01T10:00:00;user=aziz;amount=25000;status=ok`. The parts after the time can come in **any order**, and extra parts may appear.\n\nWrite `top_spenders(lines, n)` that returns a list of `(user, total, count)`:\n\n- only lines with `status=ok`, a user and a valid amount above 0 (whole numbers)\n- `total`: sum of the amounts, `count`: number of lines\n- highest total first, ties by user name; at most `n` entries\n- broken lines are ignored",
+     "starter": "def top_spenders(lines, n):\n    pass",
+     "hints": [
+      "Split at `;`, skip the time, and build a dict from the `key=value` parts.",
+      "Check all conditions before you add anything."
+     ],
+     "tests": [
+      {
+       "name": "basic",
+       "code": "log = ['t;user=aziz;amount=100;status=ok', 't;user=lola;amount=250;status=ok', 't;user=aziz;amount=200;status=ok']\nexpect(top_spenders(log, 5), [('aziz', 300, 2), ('lola', 250, 1)], 'top_spenders(log, 5)')"
+      },
+      {
+       "name": "any order, extra parts",
+       "code": "expect(top_spenders(['t;status=ok;device=ios;amount=5;user=bek'], 1), [('bek', 5, 1)], 'top_spenders(log, 1)')"
+      },
+      {
+       "name": "other statuses and bad amounts",
+       "code": "log = ['t;user=a;amount=10;status=failed', 't;user=b;amount=x;status=ok', 't;user=c;amount=-5;status=ok', 't;user=d;amount=0;status=ok', 't;amount=9;status=ok', 't;user=;amount=9;status=ok', 't;user=e;amount=7;status=ok']\nexpect(top_spenders(log, 9), [('e', 7, 1)], 'top_spenders(log, 9)')"
+      },
+      {
+       "name": "ties and limit",
+       "code": "log = ['t;user=z;amount=5;status=ok', 't;user=a;amount=5;status=ok', 't;user=m;amount=5;status=ok']\nexpect(top_spenders(log, 2), [('a', 5, 1), ('m', 5, 1)], 'top_spenders(log, 2)')"
+      },
+      {
+       "name": "rubbish",
+       "code": "expect(top_spenders(['', 'hello', ';;;', 't;user'], 3), [], 'log without valid lines')"
+      }
+     ],
+     "solution": "from collections import defaultdict\n\n\ndef top_spenders(lines, n):\n    totals = defaultdict(lambda: [0, 0])\n    for line in lines:\n        fields = dict(part.split(\"=\", 1) for part in line.split(\";\")[1:] if \"=\" in part)\n        user, amount = fields.get(\"user\"), fields.get(\"amount\", \"\")\n        if fields.get(\"status\") != \"ok\" or not user or not amount.isdigit() or int(amount) == 0:\n            continue\n        totals[user][0] += int(amount)\n        totals[user][1] += 1\n    ranked = sorted(totals.items(), key=lambda item: (-item[1][0], item[0]))\n    return [(user, total, count) for user, (total, count) in ranked[:n]]",
+     "explain": "Turning the key=value parts into a dict makes the order irrelevant. `isdigit()` accepts only plain whole numbers, so `-5` and `x` are out. Sorting with `(-total, name)` handles the ties."
+    },
+    {
+     "id": "d14-e06",
+     "type": "python",
+     "title": "How many operators do we need?",
+     "topic": "exam",
+     "brief": "The highest number of overlapping calls.",
+     "minutes": 14,
+     "level": 3,
+     "ticket": "The call centre has a list of calls as `(start, end)` in minutes. Write `peak_load(calls)` that returns `(peak, since)`: the highest number of calls running **at the same time**, and the first minute at which this number is reached.\n\nA call that ends at minute 10 does **not** overlap with one that starts at minute 10. Without calls, return `(0, None)`.\n\nComparing every call with every other is too slow for 100,000 calls.",
+     "starter": "def peak_load(calls):\n    pass",
+     "hints": [
+      "Think in events instead of intervals: what changes at the start, what at the end?",
+      "Sort all events by time; at equal times, ends come first."
+     ],
+     "tests": [
+      {
+       "name": "overlap",
+       "code": "expect(peak_load([(0, 10), (5, 15), (8, 9), (20, 30)]), (3, 8), 'peak_load(calls)')"
+      },
+      {
+       "name": "touching calls do not overlap",
+       "code": "expect(peak_load([(0, 10), (10, 20)]), (1, 0), 'peak_load(calls)')"
+      },
+      {
+       "name": "same start",
+       "code": "expect(peak_load([(5, 6), (5, 7), (1, 2)]), (2, 5), 'peak_load(calls)')"
+      },
+      {
+       "name": "the first time the peak is reached",
+       "code": "expect(peak_load([(0, 5), (1, 3), (10, 15), (11, 12)]), (2, 1), 'peak_load(calls)')"
+      },
+      {
+       "name": "no calls",
+       "code": "expect(peak_load([]), (0, None), 'peak_load([])')"
+      },
+      {
+       "name": "many calls",
+       "code": "calls = [(i, i + 50) for i in range(20000)]\nexpect(peak_load(calls), (50, 49), 'peak of 20,000 calls')"
+      }
+     ],
+     "solution": "def peak_load(calls):\n    events = []\n    for start, end in calls:\n        events.append((start, 1))\n        events.append((end, -1))\n    running, peak, since = 0, 0, None\n    for minute, change in sorted(events):\n        running += change\n        if running > peak:\n            peak, since = running, minute\n    return peak, since",
+     "explain": "Turn every call into two events, +1 at the start and -1 at the end, sort them and keep a running sum: the sweep line. Because -1 sorts before +1, calls that only touch do not overlap. O(n log n). In SQL you would solve it with `UNION ALL` and a running SUM."
+    },
+    {
+     "id": "d14-e07",
+     "type": "python",
+     "title": "Weekly report with pandas",
+     "topic": "exam",
+     "brief": "Merge, group and compare with pandas.",
+     "minutes": 14,
+     "level": 3,
+     "ticket": "Write `weekly_report(sales, targets)`:\n\n- `sales`: `sale_date` (ISO text), `shop`, `amount` (some amounts are missing)\n- `targets`: `shop`, `weekly_target`\n\nReturn one row per `week` (Monday of the week as ISO text) and `shop` that had sales in that week:\n\n- `week`, `shop`, `revenue` (missing amounts count as 0)\n- `target`: the weekly target; 0 if the shop has none\n- `reached`: True if `revenue >= target`\n- sorted by `week`, then `shop`, with a clean index",
+     "starter": "import pandas as pd\n\n\ndef weekly_report(sales, targets):\n    pass",
+     "hints": [
+      "`days - pd.to_timedelta(days.dt.weekday, unit='D')` gives the Monday.",
+      "Merge with `how='left'` and fill the missing targets with 0."
+     ],
+     "tests": [
+      {
+       "name": "two weeks",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_date': ['2026-06-01', '2026-06-07', '2026-06-08', '2026-06-03'], 'shop': ['A', 'A', 'A', 'B'], 'amount': [100.0, 50.0, 70.0, 30.0]})\nt = pd.DataFrame({'shop': ['A', 'B'], 'weekly_target': [120, 40]})\nexpect(weekly_report(s, t).to_dict('records'), [{'week': '2026-06-01', 'shop': 'A', 'revenue': 150.0, 'target': 120, 'reached': True}, {'week': '2026-06-01', 'shop': 'B', 'revenue': 30.0, 'target': 40, 'reached': False}, {'week': '2026-06-08', 'shop': 'A', 'revenue': 70.0, 'target': 120, 'reached': False}], 'weekly_report(...)')"
+      },
+      {
+       "name": "no target, missing amounts",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_date': ['2026-06-10', '2026-06-10'], 'shop': ['C', 'C'], 'amount': [None, 5.0]})\nt = pd.DataFrame({'shop': ['A'], 'weekly_target': [1]})\nr = weekly_report(s, t)\nexpect((r['week'].iloc[0], float(r['revenue'].iloc[0]), float(r['target'].iloc[0]), bool(r['reached'].iloc[0])), ('2026-06-08', 5.0, 0.0, True), '(week, revenue, target, reached)')"
+      },
+      {
+       "name": "week across a year",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_date': ['2026-01-02'], 'shop': ['A'], 'amount': [1.0]})\nt = pd.DataFrame({'shop': ['A'], 'weekly_target': [1]})\nexpect(list(weekly_report(s, t)['week']), ['2025-12-29'], 'week')"
+      },
+      {
+       "name": "columns and index",
+       "code": "import pandas as pd\ns = pd.DataFrame({'sale_date': ['2026-06-08', '2026-06-01'], 'shop': ['A', 'A'], 'amount': [1.0, 1.0]})\nt = pd.DataFrame({'shop': ['A'], 'weekly_target': [1]})\nr = weekly_report(s, t)\nexpect((list(r.columns), list(r.index)), (['week', 'shop', 'revenue', 'target', 'reached'], [0, 1]), '(columns, index)')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef weekly_report(sales, targets):\n    days = pd.to_datetime(sales[\"sale_date\"])\n    monday = days - pd.to_timedelta(days.dt.weekday, unit=\"D\")\n    work = sales.assign(week=monday.dt.strftime(\"%Y-%m-%d\"), amount=sales[\"amount\"].fillna(0))\n    report = work.groupby([\"week\", \"shop\"], as_index=False).agg(revenue=(\"amount\", \"sum\"))\n    report = report.merge(targets, on=\"shop\", how=\"left\", validate=\"many_to_one\")\n    report[\"target\"] = report[\"weekly_target\"].fillna(0)\n    report[\"reached\"] = report[\"revenue\"] >= report[\"target\"]\n    return report[[\"week\", \"shop\", \"revenue\", \"target\", \"reached\"]].sort_values([\"week\", \"shop\"]).reset_index(drop=True)",
+     "explain": "Monday is the date minus its weekday number (0 = Monday). Group first and merge the targets afterwards, with a LEFT JOIN, so that shops without a target stay in the report.",
+     "packages": [
+      "pandas"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "project",
+   "title": "Final project in VS Code",
+   "intro": "The task most companies give as a test assignment, in a small version.",
+   "tasks": [
+    {
+     "id": "d14-x01",
+     "type": "project",
+     "lang": "python",
+     "title": "Project: a daily sales pipeline",
+     "topic": "folder of files, validation, log table, idempotent load",
+     "brief": "Extract, transform, load, log: a complete small pipeline.",
+     "minutes": 60,
+     "ticket": "The practical part of the final. In **VS Code**, build a pipeline that loads daily sales files into your SQL Server. Take your time; this project belongs in your portfolio.\n\nDownload the three files into a folder `inbox` of your project. Create these tables from your script if they do not exist:\n\n```\nlab.shop_sales     (sale_id INT PRIMARY KEY, sale_date DATE, sku VARCHAR(20), qty INT, price DECIMAL(12,2), amount DECIMAL(14,2), file_name VARCHAR(60))\nlab.shop_rejects   (file_name VARCHAR(60), line_no INT, reason VARCHAR(100))\nlab.shop_load_log  (file_name VARCHAR(60) PRIMARY KEY, rows_read INT, rows_loaded INT, rows_rejected INT, loaded_at DATETIME2(0))\n```\n\n**For every file `sales_*.csv`** (separator `;`, processed in name order):\n\n- a file that is already in the log is **skipped**\n- a row is rejected with a reason when it does not have 5 fields, the sku is empty, the date is invalid, `qty` is not a whole number of 1 or more, the price is not above 0, or the `sale_id` **was already loaded** (from this or an earlier file)\n- `amount = qty * price`\n- all rows, rejects and the log entry of **one file** belong to one transaction. If something fails, nothing of this file stays\n\nRunning the script twice must not change anything. Print one line per file, for example `sales_2026-06-24.csv: read 16, loaded 14, rejected 2`.\n\n**For your portfolio:** split the code into functions, add a `README.md` with a short description and the commands to start it, and two or three pytest tests for the row validation.",
+     "files": {
+      "sales_2026-06-24.csv": "sale_id;sale_date;sku;qty;price\n5001;2026-06-24;KTL-17;2;189000\n5002;2026-06-24;TEA-GR;3;24500\n5003;2026-06-24;TEA-GR;1;24500\n5004;2026-06-24;SHOE-41;3;415000\n5005;2026-06-24;SHOE-41;0;415000\n5006;2026-06-24;SHOE-41;1;415000\n5007;2026-06-24;TEA-GR;2;24500\n5008;2026-06-24;TEA-GR;3;24500\n5009;2026-06-24;TEA-GR;3;24500\n5010;2026-06-24;  ;2;96000\n5011;2026-06-24;PHN-A3;3;3150000\n5012;2026-06-24;PHN-A3;1;3150000\n5013;2026-06-24;KTL-17;1;189000\n5014;2026-06-24;LMP-02;3;96000\n5015;2026-06-24;KTL-17;1;189000\n5016;2026-06-24;TEA-GR;2;24500",
+      "sales_2026-06-25.csv": "sale_id;sale_date;sku;qty;price\n5017;2026-06-25;SHOE-41;4;415000\n5018;2026-06-25;LMP-02;4;96000\n5019;2026-06-25;LMP-02;1;96000\n5020;2026-06-25;KTL-17;3;-189000\n5021;2026-06-25;PHN-A3;1;3150000\n5022;2026-06-25;SHOE-41;2;415000\n5023;2026-06-25;TEA-GR;4;24500\n5024;2026-06-25;LMP-02;2;96000\n5025;2026-06-25;SHOE-41;3;415000\n5026;2026-06-25;LMP-02;3;96000\n5027;2026-06-25;KTL-17;1;189000\n5028;2026-06-25;KTL-17;3;189000\n5029;2026-13-40;TEA-GR;1;24500\n5030;2026-06-25;KTL-17;2;189000\n5031;2026-06-25;SHOE-41;1;415000\n5032;2026-06-25;LMP-02;1;96000\n5033;2026-06-25;SHOE-41;4;415000\n5034;2026-06-25;PHN-A3;4;3150000",
+      "sales_2026-06-26.csv": "sale_id;sale_date;sku;qty;price\n5035;2026-06-26;SHOE-41;3;415000\n5036;2026-06-26;SHOE-41;4;415000\n5037;2026-06-26;SHOE-41;4;415000\n5038;2026-06-26;LMP-02;1;96000\n5039;2026-06-26;TEA-GR;4;24500\n5040;2026-06-26;SHOE-41;2;415000\n5041;2026-06-26;SHOE-41;two;415000\n5042;2026-06-26;KTL-17;2\n5043;2026-06-26;SHOE-41;3;415000\n5044;2026-06-26;LMP-02;4;96000\n5045;2026-06-26;KTL-17;4;189000\n5007;2026-06-26;SHOE-41;1;415000\n5047;2026-06-26;TEA-GR;3;24500\n5048;2026-06-26;SHOE-41;3;415000\n5049;2026-06-26;TEA-GR;3;24500"
+     },
+     "hints": [
+      "Work in this order: parse one line, read one file, create the tables, load one file, loop over all files.",
+      "Read the known `sale_id` values into a set before you start with a file.",
+      "The log entry is written in the same transaction as the rows. Otherwise a crash between the two leaves you with a file that is loaded but not logged.",
+      "Test the second run. It must print \"skipped\" three times."
+     ],
+     "solution": "from datetime import date, datetime\nfrom decimal import Decimal, InvalidOperation\nfrom pathlib import Path\n\nimport pyodbc\n\nSERVER = r\"localhost\\SQLEXPRESS\"\nCONNECTION = (\n    \"DRIVER={ODBC Driver 18 for SQL Server};\"\n    f\"SERVER={SERVER};DATABASE=DEForge;Trusted_Connection=yes;TrustServerCertificate=yes\"\n)\nINBOX = Path(__file__).with_name(\"inbox\")\n\nTABLES = [\n    '''IF OBJECT_ID('lab.shop_sales') IS NULL\n       CREATE TABLE lab.shop_sales (\n           sale_id INT NOT NULL PRIMARY KEY, sale_date DATE NOT NULL, sku VARCHAR(20) NOT NULL,\n           qty INT NOT NULL, price DECIMAL(12,2) NOT NULL, amount DECIMAL(14,2) NOT NULL, file_name VARCHAR(60) NOT NULL);''',\n    '''IF OBJECT_ID('lab.shop_rejects') IS NULL\n       CREATE TABLE lab.shop_rejects (file_name VARCHAR(60) NOT NULL, line_no INT NOT NULL, reason VARCHAR(100) NOT NULL);''',\n    '''IF OBJECT_ID('lab.shop_load_log') IS NULL\n       CREATE TABLE lab.shop_load_log (\n           file_name VARCHAR(60) NOT NULL PRIMARY KEY, rows_read INT NOT NULL, rows_loaded INT NOT NULL,\n           rows_rejected INT NOT NULL, loaded_at DATETIME2(0) NOT NULL);''',\n]\n\n\ndef parse_row(line):\n    parts = [part.strip() for part in line.split(\";\")]\n    if len(parts) != 5:\n        raise ValueError(f\"expected 5 fields, got {len(parts)}\")\n    sale_id, sale_date, sku, qty, price = parts\n    if not sku:\n        raise ValueError(\"empty sku\")\n    try:\n        day = date.fromisoformat(sale_date)\n    except ValueError:\n        raise ValueError(f\"bad date {sale_date}\") from None\n    if not qty.isdigit() or int(qty) < 1:\n        raise ValueError(f\"bad quantity {qty}\")\n    try:\n        amount = Decimal(price)\n    except InvalidOperation:\n        raise ValueError(f\"bad price {price}\") from None\n    if amount <= 0:\n        raise ValueError(f\"bad price {price}\")\n    return int(sale_id), day, sku, int(qty), amount, int(qty) * amount\n\n\ndef read_file(path, known_ids):\n    good, rejects, rows_read = [], [], 0\n    lines = path.read_text(encoding=\"utf-8\").splitlines()\n    for line_no, line in enumerate(lines[1:], start=2):\n        if not line.strip():\n            continue\n        rows_read += 1\n        try:\n            row = parse_row(line)\n            if row[0] in known_ids:\n                raise ValueError(f\"duplicate sale_id {row[0]}\")\n        except ValueError as error:\n            rejects.append((path.name, line_no, str(error)))\n            continue\n        known_ids.add(row[0])\n        good.append((*row, path.name))\n    return good, rejects, rows_read\n\n\ndef load_file(conn, path):\n    cur = conn.cursor()\n    if cur.execute(\"SELECT COUNT(*) FROM lab.shop_load_log WHERE file_name = ?\", path.name).fetchone()[0]:\n        print(f\"{path.name}: already loaded, skipped\")\n        return\n    known_ids = {row[0] for row in cur.execute(\"SELECT sale_id FROM lab.shop_sales\").fetchall()}\n    good, rejects, rows_read = read_file(path, known_ids)\n    try:\n        if good:\n            cur.executemany(\n                \"INSERT INTO lab.shop_sales (sale_id, sale_date, sku, qty, price, amount, file_name) VALUES (?, ?, ?, ?, ?, ?, ?)\", good)\n        if rejects:\n            cur.executemany(\"INSERT INTO lab.shop_rejects (file_name, line_no, reason) VALUES (?, ?, ?)\", rejects)\n        cur.execute(\n            \"INSERT INTO lab.shop_load_log (file_name, rows_read, rows_loaded, rows_rejected, loaded_at) VALUES (?, ?, ?, ?, ?)\",\n            path.name, rows_read, len(good), len(rejects), datetime.now().replace(microsecond=0))\n        conn.commit()\n    except Exception:\n        conn.rollback()\n        raise\n    print(f\"{path.name}: read {rows_read}, loaded {len(good)}, rejected {len(rejects)}\")\n\n\ndef main():\n    conn = pyodbc.connect(CONNECTION)\n    try:\n        for statement in TABLES:\n            conn.cursor().execute(statement)\n        conn.commit()\n        for path in sorted(INBOX.glob(\"sales_*.csv\")):\n            load_file(conn, path)\n    finally:\n        conn.close()\n\n\nif __name__ == \"__main__\":\n    main()",
+     "explain": "What reviewers like about such a project: parsing is separate from the database, each file is one transaction, the log table makes the run repeatable, and rejects keep their line number. Possible next steps: `argparse` for the folder, `logging` instead of `print`, a `MERGE` for corrected sales, and a scheduled start with the Windows Task Scheduler.",
+     "check": {
+      "kind": "expect",
+      "verify": "SELECT g.file_name, g.rows_read, g.rows_loaded, g.rows_rejected, SUM(s.amount) AS amount\nFROM lab.shop_load_log AS g\nJOIN lab.shop_sales AS s ON s.file_name = g.file_name\nWHERE g.rows_rejected = (SELECT COUNT(*) FROM lab.shop_rejects AS r WHERE r.file_name = g.file_name)\nGROUP BY g.file_name, g.rows_read, g.rows_loaded, g.rows_rejected\nHAVING COUNT(*) = g.rows_loaded\nORDER BY g.file_name;",
+      "expected": {
+       "columns": [
+        "file_name",
+        "rows_read",
+        "rows_loaded",
+        "rows_rejected",
+        "amount"
+       ],
+       "rows": [
+        [
+         "sales_2026-06-24.csv",
+         16,
+         14,
+         2,
+         "15647000.00"
+        ],
+        [
+         "sales_2026-06-25.csv",
+         18,
+         16,
+         2,
+         "23848000.00"
+        ],
+        [
+         "sales_2026-06-26.csv",
+         15,
+         12,
+         3,
+         "9366000.00"
+        ]
+       ]
+      },
+      "ordered": true
+     }
+    }
+   ]
+  }
+ ]
+}

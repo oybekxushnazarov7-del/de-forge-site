@@ -1,0 +1,354 @@
+{
+ "id": "d21",
+ "title": "Middle final",
+ "intro": "The last day. A design case, the big questions, and an exam at middle level. Whatever the score says: compare today's code with your code from day 1.",
+ "sections": [
+  {
+   "id": "design",
+   "title": "Think like the responsible engineer",
+   "cheat": "**The design interview: \"Build a data platform for our food delivery app\"**\n\nNobody expects a finished answer. They want to see how you think. A path that always works:\n\n1. **Questions first (5 minutes).** Who uses the data, for which decisions? How much data per day? How fresh must it be: minutes, hours, a day? Which systems are the sources?\n2. **The big picture.** Sources → staging (raw) → warehouse (cleaned, modelled) → marts and reports. Draw boxes and arrows.\n3. **The model.** Process, grain, dimensions, facts. For example one row per order line, one row per delivery.\n4. **The load.** Full or incremental, watermark or CDC, order of steps, idempotency, what happens after a failure.\n5. **Quality and operation.** Checks, monitoring, alerts, documentation, access rights for personal data.\n6. **Growth.** What breaks first with ten times the data? Partitioning, columnstore, Spark, a queue for events.\n\nSay your assumptions aloud, name one alternative for every decision and explain why you did not choose it.\n\n**After day 21**\n\n- Repeat your \"Not yet\" cards until the pile is empty, and let the drills come back.\n- Polish the three projects: README, tests, clean history. Pin them on your GitHub profile.\n- Apply before you feel ready. Five interviews teach more than another month of exercises.\n- Next topics by demand: Airflow, dbt, Spark, Kafka, one cloud (AWS or Azure), Docker, Git workflows in teams.",
+   "tasks": [
+    {
+     "id": "d21-q01",
+     "type": "quiz",
+     "kind": "predict",
+     "lang": "sql",
+     "title": "Case: a bank wants a card report",
+     "topic": "design decisions under constraints",
+     "minutes": 10,
+     "ticket": "**The situation.** A bank processes 3 million card payments a day in an Oracle database. Managers want a report on the previous day at **8:00**: turnover per region, card type and hour, compared with the same weekday of the last four weeks. The payment system may only be read between 1:00 and 4:00. Card numbers must not leave the payment system. Payments can be corrected up to five days later.\n\nDecide like the responsible engineer.",
+     "questions": [
+      {
+       "prompt": "How do you extract the data?",
+       "type": "choice",
+       "options": [
+        "Incrementally by change time, with an overlap, between 1:00 and 4:00",
+        "Every night the complete table",
+        "Directly from the report with a live connection to the payment system"
+       ],
+       "answer": 0,
+       "explain": "Three million changes are easy to move in the window; billions of old rows are not. A live connection would load the payment system during the day, which is forbidden."
+      },
+      {
+       "prompt": "What is the grain of the fact table?",
+       "type": "choice",
+       "options": [
+        "One row per payment",
+        "One row per region and day",
+        "One row per customer"
+       ],
+       "answer": 0,
+       "explain": "Keep the finest grain. Today they ask per hour, next month per merchant. The report itself can read a summary table built from it."
+      },
+      {
+       "prompt": "A payment of Monday is corrected on Thursday. What must the load do?",
+       "type": "choice",
+       "options": [
+        "Update the payment by its key and recalculate the summary of Monday",
+        "Insert a second row for Thursday",
+        "Ignore corrections, they are rare"
+       ],
+       "answer": 0,
+       "explain": "Upsert by the business key, and rebuild the affected days. The summary is replaced, never adjusted by a difference."
+      },
+      {
+       "prompt": "How do you handle the card numbers?",
+       "type": "choice",
+       "options": [
+        "The extraction replaces them by a keyed hash (token) before the data leaves",
+        "Copy them and restrict access in the warehouse",
+        "Store only the last four digits and use them as the key"
+       ],
+       "answer": 0,
+       "explain": "The rule says they must not leave. A keyed hash still lets you count different cards. The last four digits are not unique, so they cannot be a key."
+      },
+      {
+       "prompt": "At 7:50 the load is ready, but the turnover of one region is 0. What should happen?",
+       "type": "choice",
+       "options": [
+        "A check compares with the usual value, stops the publication and alerts the engineer",
+        "Publish on time; zero is a number, too",
+        "Delete the region from the report"
+       ],
+       "answer": 0,
+       "explain": "A late report is annoying, a wrong one destroys trust. Show yesterday's version with a note while you investigate."
+      },
+      {
+       "prompt": "In a year, 30 million payments a day are expected. What do you prepare now, without wasted effort?",
+       "type": "choice",
+       "options": [
+        "Partition the fact table by day, use columnstore, keep loads incremental",
+        "Rewrite everything for Spark today",
+        "Nothing; the server can be exchanged"
+       ],
+       "answer": 0,
+       "explain": "Partitioned columnstore handles billions of rows, and the design stays simple. Prepare what is cheap now and expensive later; leave the rest."
+      }
+     ]
+    },
+    {
+     "id": "d21-c01",
+     "type": "cards",
+     "title": "Questions of the day",
+     "minutes": 12,
+     "ticket": "Five questions interviewers really ask.",
+     "cards": [
+      {
+       "q": "Design a data warehouse for a food delivery app. How do you begin?",
+       "a": "With questions: who needs which decisions, how fresh, how much data, which sources. Then the main process: orders. Grain: one row per order line, plus a second fact table with one row per delivery, because delivery time has a different grain.\n\nDimensions: date, time of day, customer, restaurant, courier, zone. Load: incremental by change time through a raw layer, idempotent per day, checks before publication. Marts for operations (delivery times) and finance (turnover). Finally I name what I would postpone, for example streaming.",
+       "topic": "design"
+      },
+      {
+       "q": "When would you use streaming instead of a nightly batch?",
+       "a": "When a decision has to be made within seconds or minutes: fraud detection, courier assignment, live stock. For management reports, a batch is simpler, cheaper and easier to repeat.\n\nStreaming brings questions with it: late events, exactly-once effects, state, permanent operation. Often micro-batches every five minutes are the best compromise.",
+       "topic": "design"
+      },
+      {
+       "q": "How do you handle personal data in a warehouse?",
+       "a": "Take only what is needed. Mask or tokenise sensitive columns as early as possible, keep the mapping separate, give access by role, and log who reads what. No personal data in logs or test systems.\n\nI also plan deletion: if a customer asks for it, I must know every place where the data lies. With a surrogate key in the facts, it is enough to anonymise one dimension row.",
+       "topic": "design"
+      },
+      {
+       "q": "Your colleague's pull request works, but you would have done it differently. What do you write?",
+       "a": "I separate three things: real mistakes, which must be fixed; suggestions, which I mark as optional; and taste, which I keep to myself. I ask questions instead of giving orders: \"What happens if the file is empty?\"\n\nI also say what I liked. The aim is that the code gets better and the colleague wants to ask me again next time.",
+       "topic": "behavioural"
+      },
+      {
+       "q": "Why should we take you for a middle position with little experience?",
+       "a": "Answer with evidence instead of adjectives: \"I have built three pipelines, all of them idempotent, tested and public on GitHub. Let me show you how one of them survives a crash in the middle of a load.\" Then: \"In my internship I worked with clients in the US, so I am used to clear written communication in English.\"\n\nBe honest about gaps and say how you close them.",
+       "topic": "behavioural"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "exam",
+   "title": "Middle final exam",
+   "exam": {
+    "minutes": 130,
+    "pass": 65
+   },
+   "intro": "Seven tasks in 130 minutes: four SQL, three Python, all of them harder than in the junior final. 65% is the bar: five solved tasks. Do the ones you recognise first; most of them are combinations of patterns you already know.",
+   "tasks": [
+    {
+     "id": "d21-e01",
+     "type": "sql",
+     "title": "Growth accounting",
+     "topic": "exam",
+     "brief": "New, retained and reactivated customers per month.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "Investors ask for **growth accounting**. For every month from **January to June 2026**, classify the customers who placed at least one order (any status) in this month:\n\n- `new`: their first order ever is in this month\n- `retained`: they also ordered in the **previous** calendar month\n- `reactivated`: they ordered at some time before, but not in the previous month\n\nReturn `month_no`, `active_customers`, `new_customers`, `retained_customers`, `reactivated_customers`, sorted by `month_no`. The last three add up to the second.",
+     "starter": "-- Your query",
+     "hints": [
+      "One row per customer and active month.",
+      "`LAG(m)` is the previous active month: NULL, exactly one month ago, or longer ago."
+     ],
+     "solution": "WITH months AS (\n    SELECT DISTINCT customer_id,\n           DATEFROMPARTS(YEAR(order_date), MONTH(order_date), 1) AS m\n    FROM market.orders\n),\nx AS (\n    SELECT customer_id, m,\n           LAG(m) OVER (PARTITION BY customer_id ORDER BY m) AS prev_m\n    FROM months\n)\nSELECT MONTH(m) AS month_no,\n       COUNT(*) AS active_customers,\n       SUM(CASE WHEN prev_m IS NULL THEN 1 ELSE 0 END) AS new_customers,\n       SUM(CASE WHEN prev_m = DATEADD(MONTH, -1, m) THEN 1 ELSE 0 END) AS retained_customers,\n       SUM(CASE WHEN prev_m < DATEADD(MONTH, -1, m) THEN 1 ELSE 0 END) AS reactivated_customers\nFROM x\nWHERE m >= '20260101'\n  AND m <  '20260701'\nGROUP BY MONTH(m)\nORDER BY month_no;",
+     "explain": "Reduce to distinct active months per customer, and `LAG` answers all three questions with one comparison. The filter on 2026 must come after the LAG, otherwise every customer of January would look new.",
+     "check": {
+      "kind": "result",
+      "ordered": true
+     }
+    },
+    {
+     "id": "d21-e02",
+     "type": "sql",
+     "title": "From a change log to a history",
+     "topic": "exam",
+     "brief": "Collapse repeated values into validity ranges.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "`#log (customer_id, changed_at DATE, city)` contains one row for each save in the CRM, also when the city did **not** change. Build a clean type 2 history:\n\n- `customer_id`, `city`\n- `valid_from`: day of the first save with this city\n- `valid_to`: day when the next, **different** city begins; `9999-12-31` for the current one\n- consecutive rows with the same city become **one** row; if a customer returns to an earlier city later, that is a new row\n- sorted by `customer_id`, `valid_from`",
+     "starter": "-- #log is ready",
+     "hints": [
+      "Compare each city with the previous one of the same customer (`LAG`).",
+      "Keep only the changes; `LEAD` on the remaining rows gives the end."
+     ],
+     "solution": "WITH marked AS (\n    SELECT customer_id, changed_at, city,\n           CASE WHEN city = LAG(city) OVER (PARTITION BY customer_id ORDER BY changed_at) THEN 0 ELSE 1 END AS is_change\n    FROM #log\n)\nSELECT customer_id, city,\n       changed_at AS valid_from,\n       LEAD(changed_at, 1, CAST('99991231' AS DATE)) OVER (PARTITION BY customer_id ORDER BY changed_at) AS valid_to\nFROM marked\nWHERE is_change = 1\nORDER BY customer_id, valid_from;",
+     "explain": "Keep only the rows where something really changed, and the next kept row marks the end. No grouping is needed. The CASE also catches the first row: a comparison with NULL is not true, so it falls into ELSE 1.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #log (customer_id INT NOT NULL, changed_at DATE NOT NULL, city NVARCHAR(30) NOT NULL, PRIMARY KEY (customer_id, changed_at));\nINSERT INTO #log (customer_id, changed_at, city)\nVALUES (1, '20250110', N'Tashkent'), (1, '20250301', N'Tashkent'), (1, '20250415', N'Navoi'), (1, '20250420', N'Navoi'), (1, '20260101', N'Tashkent'),\n       (2, '20250601', N'Khiva'), (3, '20250105', N'Bukhara'), (3, '20250106', N'Samarkand'), (3, '20250107', N'Samarkand'), (3, '20260301', N'Samarkand');"
+     }
+    },
+    {
+     "id": "d21-e03",
+     "type": "sql",
+     "title": "A load that explains itself",
+     "topic": "exam",
+     "brief": "Validate, upsert and log in one procedure.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "`#incoming (row_id, sku, price)` holds raw texts, `#prices (sku VARCHAR(20) PRIMARY KEY, price DECIMAL(12,2))` is the target, `#rejects (row_id, reason)` and `#log (inserted INT, updated INT, rejected INT)` are empty.\n\nCreate **`lab.load_prices`** without parameters. In one transaction:\n\n- reject rows with an empty or missing `sku` (`no sku`) and rows whose `price` is not a number above 0 (`bad price`); `no sku` is checked first\n- of the remaining rows, the highest `row_id` per `sku` counts\n- insert unknown SKUs, update known ones **only if the price differs**\n- write one row into `#log`: real inserts, real updates, rejected rows\n- `#rejects` contains only the rejects of the latest run\n\nThe check calls it twice.",
+     "starter": "CREATE OR ALTER PROCEDURE lab.load_prices\nAS\nBEGIN\n    SET NOCOUNT ON;\n\nEND;",
+     "hints": [
+      "A temp table with cleaned values and a `reason` column makes the rest simple.",
+      "`TRY_CONVERT(DECIMAL(12,2), price)` is NULL for rubbish.",
+      "Save `@@ROWCOUNT` immediately after each statement."
+     ],
+     "solution": "CREATE OR ALTER PROCEDURE lab.load_prices\nAS\nBEGIN\n    SET NOCOUNT ON;\n    SET XACT_ABORT ON;\n    DECLARE @inserted INT, @updated INT, @rejected INT;\n\n    SELECT row_id, TRIM(sku) AS sku, TRY_CONVERT(DECIMAL(12,2), price) AS price,\n           CASE WHEN sku IS NULL OR TRIM(sku) = '' THEN 'no sku'\n                WHEN TRY_CONVERT(DECIMAL(12,2), price) IS NULL OR TRY_CONVERT(DECIMAL(12,2), price) <= 0 THEN 'bad price'\n           END AS reason\n    INTO #checked\n    FROM #incoming;\n\n    SELECT sku, price\n    INTO #latest\n    FROM (SELECT sku, price, ROW_NUMBER() OVER (PARTITION BY sku ORDER BY row_id DESC) AS rn\n          FROM #checked\n          WHERE reason IS NULL) AS x\n    WHERE rn = 1;\n\n    BEGIN TRANSACTION;\n\n    DELETE FROM #rejects;\n\n    INSERT INTO #rejects (row_id, reason)\n    SELECT row_id, reason FROM #checked WHERE reason IS NOT NULL;\n    SET @rejected = @@ROWCOUNT;\n\n    UPDATE t\n    SET t.price = l.price\n    FROM #prices AS t\n    JOIN #latest AS l ON l.sku = t.sku\n    WHERE t.price <> l.price;\n    SET @updated = @@ROWCOUNT;\n\n    INSERT INTO #prices (sku, price)\n    SELECT l.sku, l.price\n    FROM #latest AS l\n    WHERE NOT EXISTS (SELECT 1 FROM #prices AS t WHERE t.sku = l.sku);\n    SET @inserted = @@ROWCOUNT;\n\n    INSERT INTO #log (inserted, updated, rejected)\n    VALUES (@inserted, @updated, @rejected);\n\n    COMMIT TRANSACTION;\nEND;",
+     "explain": "Judge once, store the judgement, then act on it. Every number in the log is an `@@ROWCOUNT` taken directly after its statement. In the second run, inserted and updated are 0: the proof that the load is idempotent.",
+     "check": {
+      "kind": "state",
+      "verify": "EXEC lab.load_prices;\nEXEC lab.load_prices;\nSELECT 'price' AS what, sku AS a, price AS b, 0 AS c, 0 AS d FROM #prices\nUNION ALL SELECT 'reject', reason, row_id, 0, 0 FROM #rejects\nUNION ALL SELECT 'log', 'run', inserted, updated, rejected FROM #log\nORDER BY what, a, b, c;",
+      "setup": "CREATE TABLE #incoming (row_id INT NOT NULL PRIMARY KEY, sku VARCHAR(20) NULL, price VARCHAR(20) NULL);\nINSERT INTO #incoming (row_id, sku, price) VALUES (1, 'KTL-17', '189000'), (2, 'TEA-GR', '24500.50'), (3, NULL, '5'), (4, '  ', 'x'), (5, 'LMP-02', 'abc'), (6, 'KTL-17', '195000'), (7, 'PHN-A3', '-1'), (8, ' SHOE-41 ', '415000'), (9, 'IRN-01', NULL);\nCREATE TABLE #prices (sku VARCHAR(20) NOT NULL PRIMARY KEY, price DECIMAL(12,2) NOT NULL);\nINSERT INTO #prices (sku, price) VALUES ('KTL-17', 180000), ('TEA-GR', 24500.50), ('OLD-99', 1);\nCREATE TABLE #rejects (row_id INT NOT NULL, reason VARCHAR(20) NOT NULL);\nCREATE TABLE #log (inserted INT NOT NULL, updated INT NOT NULL, rejected INT NOT NULL);",
+      "ordered": true,
+      "tx": "auto"
+     }
+    },
+    {
+     "id": "d21-e04",
+     "type": "sql",
+     "title": "How many couriers at once?",
+     "topic": "exam",
+     "brief": "The peak of overlapping intervals per zone.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "`#trips (trip_id, zone, started_at, ended_at)` contains courier trips. For each zone find the **highest number of trips running at the same time**:\n\n- `zone`\n- `peak`: the highest number\n- `reached_at`: the first time this number was reached\n- a trip that ends at 10:00 does not overlap with one that starts at 10:00\n- sorted by `zone`\n\nDo not compare every trip with every other; think in events.",
+     "starter": "-- #trips is ready",
+     "hints": [
+      "`UNION ALL` of starts (+1) and ends (-1).",
+      "Running SUM ordered by time; at equal times, -1 comes first."
+     ],
+     "solution": "WITH events AS (\n    SELECT zone, started_at AS t, 1 AS change FROM #trips\n    UNION ALL\n    SELECT zone, ended_at, -1 FROM #trips\n),\nrunning AS (\n    SELECT zone, t, change,\n           SUM(change) OVER (PARTITION BY zone ORDER BY t, change\n                             ROWS UNBOUNDED PRECEDING) AS active\n    FROM events\n),\nranked AS (\n    SELECT zone, t, active,\n           ROW_NUMBER() OVER (PARTITION BY zone ORDER BY active DESC, t) AS rn\n    FROM running\n)\nSELECT zone, active AS peak, t AS reached_at\nFROM ranked\nWHERE rn = 1\nORDER BY zone;",
+     "explain": "The sweep line from day 14, now in SQL: +1 at the start, -1 at the end, running sum. The sort by `change` puts the ends before the starts at equal times. One pass over the sorted events instead of a quadratic self join.",
+     "check": {
+      "kind": "result",
+      "ordered": true,
+      "setup": "CREATE TABLE #trips (trip_id INT NOT NULL PRIMARY KEY, zone VARCHAR(10) NOT NULL, started_at DATETIME2(0) NOT NULL, ended_at DATETIME2(0) NOT NULL);\nINSERT INTO #trips (trip_id, zone, started_at, ended_at)\nVALUES (1, 'North', '2026-06-01T09:00:00', '2026-06-01T09:40:00'), (2, 'North', '2026-06-01T09:10:00', '2026-06-01T10:00:00'), (3, 'North', '2026-06-01T09:30:00', '2026-06-01T09:35:00'),\n       (4, 'North', '2026-06-01T10:00:00', '2026-06-01T10:30:00'), (5, 'South', '2026-06-01T09:00:00', '2026-06-01T10:00:00'), (6, 'South', '2026-06-01T10:00:00', '2026-06-01T11:00:00'),\n       (7, 'East', '2026-06-01T08:00:00', '2026-06-01T12:00:00'), (8, 'East', '2026-06-01T11:59:00', '2026-06-01T12:30:00'), (9, 'East', '2026-06-01T09:00:00', '2026-06-01T09:05:00'), (10, 'North', '2026-06-01T12:00:00', '2026-06-01T12:20:00');"
+     }
+    },
+    {
+     "id": "d21-e05",
+     "type": "python",
+     "title": "Windows over a stream",
+     "topic": "exam",
+     "brief": "Tumbling windows with late events.",
+     "minutes": 18,
+     "level": 3,
+     "ticket": "A stream delivers events `(event_time, key, amount)` with times in whole seconds, **slightly out of order**. Write a generator `tumbling(events, size, lateness)`:\n\n- an event belongs to the window that starts at `event_time - event_time % size`\n- the *watermark* is the highest event time seen so far minus `lateness`\n- a window is finished as soon as its end (`start + size`) is less than or equal to the watermark. Then yield `(window_start, {key: total})` with the keys sorted\n- several windows that finish at the same time come in order of their start\n- an event for a window that is **already finished** is too late: drop it, and count it\n- at the end of the stream, all open windows are finished in order, and as the very last value yield `(\"late\", number of dropped events)`",
+     "starter": "def tumbling(events, size, lateness):\n    yield",
+     "hints": [
+      "Keep a dict from window start to its totals.",
+      "After each event, update the highest time and finish all windows whose end is at or below the watermark.",
+      "Too late means: the end of its window is at or below the current watermark."
+     ],
+     "tests": [
+      {
+       "name": "two windows",
+       "code": "e = [(1, 'a', 5), (3, 'b', 1), (4, 'a', 2), (12, 'a', 7)]\nexpect(list(tumbling(e, 10, 0)), [(0, {'a': 7, 'b': 1}), (10, {'a': 7}), ('late', 0)], 'output')"
+      },
+      {
+       "name": "out of order but in time",
+       "code": "e = [(8, 'a', 1), (11, 'a', 1), (9, 'a', 1), (15, 'a', 1)]\nexpect(list(tumbling(e, 10, 5)), [(0, {'a': 2}), (10, {'a': 2}), ('late', 0)], 'output')"
+      },
+      {
+       "name": "too late",
+       "code": "e = [(8, 'a', 1), (20, 'a', 1), (9, 'a', 100)]\nexpect(list(tumbling(e, 10, 5)), [(0, {'a': 1}), (20, {'a': 1}), ('late', 1)], 'output')"
+      },
+      {
+       "name": "emitted as soon as possible",
+       "code": "seen = []\ndef src():\n    for x in [(1, 'a', 1), (10, 'a', 1), (11, 'a', 1), (30, 'a', 1)]:\n        seen.append(x[0]); yield x\ng = tumbling(src(), 10, 1)\nexpect((next(g), seen), ((0, {'a': 1}), [1, 10, 11]), '(first window, events read so far)')"
+      },
+      {
+       "name": "several windows at once, sorted keys",
+       "code": "e = [(1, 'z', 1), (2, 'b', 1), (12, 'a', 1), (50, 'a', 1)]\nr = list(tumbling(e, 10, 0))\nexpect([w for w, _ in r], [0, 10, 50, 'late'], 'windows')\nexpect(list(r[0][1]), ['b', 'z'], 'keys of the first window')"
+      },
+      {
+       "name": "empty stream",
+       "code": "expect(list(tumbling([], 10, 0)), [('late', 0)], 'output')"
+      }
+     ],
+     "solution": "def tumbling(events, size, lateness):\n    windows = {}\n    highest = finished_until = None\n    late = 0\n    for event_time, key, amount in events:\n        start = event_time - event_time % size\n        if finished_until is not None and start + size <= finished_until:\n            late += 1\n            continue\n        totals = windows.setdefault(start, {})\n        totals[key] = totals.get(key, 0) + amount\n        if highest is None or event_time > highest:\n            highest = event_time\n            finished_until = highest - lateness\n            for done in sorted(w for w in windows if w + size <= finished_until):\n                yield done, dict(sorted(windows.pop(done).items()))\n    for start in sorted(windows):\n        yield start, dict(sorted(windows[start].items()))\n    yield \"late\", late",
+     "explain": "This is what Spark Structured Streaming and Flink do with a *watermark*: it decides how long to wait for stragglers. A large lateness gives complete results late, a small one gives fast results and drops more. Whoever can explain this trade-off has understood streaming."
+    },
+    {
+     "id": "d21-e06",
+     "type": "python",
+     "title": "As few workers as possible",
+     "topic": "exam",
+     "brief": "Assign overlapping jobs to workers.",
+     "minutes": 15,
+     "level": 3,
+     "ticket": "Jobs have fixed times: `(name, start, end)`. One worker can do only one job at a time; the next job may begin exactly when the previous one ends. Write `assign(jobs)` that returns a dict `{name: worker number}` with the **smallest possible** number of workers:\n\n- workers are numbered 1, 2, 3 ...\n- go through the jobs by start time (ties by name) and give each job to the free worker with the **lowest number**; if nobody is free, a new worker is added\n- it must be fast for 100,000 jobs",
+     "starter": "def assign(jobs):\n    pass",
+     "hints": [
+      "Sort the jobs by start.",
+      "A heap of busy workers ordered by their end time, and a heap of free worker numbers.",
+      "Before each job, move everybody who has finished from busy to free."
+     ],
+     "tests": [
+      {
+       "name": "three jobs, two workers",
+       "code": "expect(assign([('a', 0, 10), ('b', 5, 15), ('c', 10, 20)]), {'a': 1, 'b': 2, 'c': 1}, 'assign(jobs)')"
+      },
+      {
+       "name": "lowest free number first",
+       "code": "expect(assign([('a', 0, 5), ('b', 0, 3), ('c', 0, 4), ('d', 6, 7), ('e', 6, 8)]), {'a': 1, 'b': 2, 'c': 3, 'd': 1, 'e': 2}, 'assign(jobs)')"
+      },
+      {
+       "name": "unsorted input",
+       "code": "expect(assign([('late', 100, 110), ('early', 0, 50)]), {'early': 1, 'late': 1}, 'assign(jobs)')"
+      },
+      {
+       "name": "ties by name",
+       "code": "expect(assign([('b', 0, 1), ('a', 0, 1)]), {'a': 1, 'b': 2}, 'assign(jobs)')"
+      },
+      {
+       "name": "empty",
+       "code": "expect(assign([]), {}, 'assign([])')"
+      },
+      {
+       "name": "many jobs",
+       "code": "import time\njobs = [('j%06d' % i, i, i + 2000) for i in range(30000)]\nstart = time.perf_counter(); r = assign(jobs); seconds = time.perf_counter() - start\nexpect(max(r.values()), 2000, 'number of workers')\nexpect_true(seconds < 3, 'took %.1f seconds for 30,000 jobs. Do not search through all workers for each job' % seconds)"
+      }
+     ],
+     "solution": "import heapq\n\n\ndef assign(jobs):\n    busy, free, result = [], [], {}\n    workers = 0\n    for name, start, end in sorted(jobs, key=lambda job: (job[1], job[0])):\n        while busy and busy[0][0] <= start:\n            heapq.heappush(free, heapq.heappop(busy)[1])\n        if free:\n            worker = heapq.heappop(free)\n        else:\n            workers += 1\n            worker = workers\n        result[name] = worker\n        heapq.heappush(busy, (end, worker))\n    return result",
+     "explain": "Two heaps: one tells who becomes free next, the other gives the lowest free number. Each job costs O(log n). The number of workers equals the highest number of overlapping jobs, which connects this task with the one about the couriers."
+    },
+    {
+     "id": "d21-e07",
+     "type": "python",
+     "title": "Retention with pandas",
+     "topic": "exam",
+     "brief": "A cohort table from raw orders.",
+     "minutes": 16,
+     "level": 3,
+     "ticket": "Write `retention(orders, max_offset)`. `orders` has `customer_id` and `order_date` (ISO text). The *cohort* of a customer is the month of the first order. Return a DataFrame:\n\n- `cohort`: text such as `2026-01`, sorted, as an ordinary column\n- `customers`: size of the cohort\n- columns `m0` to `m<max_offset>`: percent of the cohort (1 decimal) that ordered in the month `offset` months after the cohort month; `0.0` when nobody did",
+     "starter": "import pandas as pd\n\n\ndef retention(orders, max_offset):\n    pass",
+     "hints": [
+      "`transform('min')` gives the first month of each customer.",
+      "Number the months continuously: `year * 12 + month - 1`.",
+      "`pivot_table(..., aggfunc='nunique')`, then `reindex(columns=range(max_offset + 1))`."
+     ],
+     "tests": [
+      {
+       "name": "two cohorts",
+       "code": "import pandas as pd\no = pd.DataFrame({'customer_id': [1, 1, 1, 2, 3, 3], 'order_date': ['2026-01-05', '2026-01-20', '2026-02-01', '2026-01-31', '2026-02-10', '2026-04-01']})\nexpect(retention(o, 2).to_dict('records'), [{'cohort': '2026-01', 'customers': 2, 'm0': 100.0, 'm1': 50.0, 'm2': 0.0}, {'cohort': '2026-02', 'customers': 1, 'm0': 100.0, 'm1': 0.0, 'm2': 100.0}], 'retention(orders, 2)')"
+      },
+      {
+       "name": "across a year",
+       "code": "import pandas as pd\no = pd.DataFrame({'customer_id': [1, 1], 'order_date': ['2025-12-31', '2026-01-01']})\nexpect(retention(o, 1).to_dict('records'), [{'cohort': '2025-12', 'customers': 1, 'm0': 100.0, 'm1': 100.0}], 'retention(orders, 1)')"
+      },
+      {
+       "name": "columns",
+       "code": "import pandas as pd\no = pd.DataFrame({'customer_id': [1], 'order_date': ['2026-01-01']})\nr = retention(o, 3)\nexpect((list(r.columns), list(r.index)), (['cohort', 'customers', 'm0', 'm1', 'm2', 'm3'], [0]), '(columns, index)')"
+      },
+      {
+       "name": "rounding",
+       "code": "import pandas as pd\no = pd.DataFrame({'customer_id': [1, 2, 3, 1], 'order_date': ['2026-01-01', '2026-01-01', '2026-01-01', '2026-02-01']})\nexpect(float(retention(o, 1)['m1'].iloc[0]), 33.3, 'm1')"
+      }
+     ],
+     "solution": "import pandas as pd\n\n\ndef retention(orders, max_offset):\n    dates = pd.to_datetime(orders[\"order_date\"])\n    work = pd.DataFrame({\"customer_id\": orders[\"customer_id\"], \"month\": dates.dt.year * 12 + dates.dt.month - 1})\n    work[\"cohort\"] = work.groupby(\"customer_id\")[\"month\"].transform(\"min\")\n    work[\"offset\"] = work[\"month\"] - work[\"cohort\"]\n    active = work.pivot_table(index=\"cohort\", columns=\"offset\", values=\"customer_id\", aggfunc=\"nunique\", fill_value=0)\n    active = active.reindex(columns=range(max_offset + 1), fill_value=0)\n    size = work.groupby(\"cohort\")[\"customer_id\"].nunique()\n    table = active.div(size, axis=0).mul(100).round(1)\n    table.columns = [f\"m{offset}\" for offset in table.columns]\n    table.insert(0, \"customers\", size)\n    table = table.reset_index()\n    table[\"cohort\"] = [f\"{number // 12}-{number % 12 + 1:02d}\" for number in table[\"cohort\"]]\n    return table",
+     "explain": "Months as one running number (year times 12 plus month) turn the offset into a subtraction, also across the end of a year. `transform(\"min\")` puts the cohort on every row, `nunique` counts each customer once, and `reindex` guarantees all columns.",
+     "packages": [
+      "pandas"
+     ]
+    }
+   ]
+  }
+ ]
+}
