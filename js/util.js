@@ -11,7 +11,7 @@
     },
     window.DEFORGE_CONFIG || {}
   );
-  DF.VERSION = "1.2.1";
+  DF.VERSION = "1.2.2";
 
   /* ---------- DOM ---------- */
   DF.h = function (tag, attrs, ...kids) {

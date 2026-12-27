@@ -116,7 +116,12 @@
   bridge.exec = async function (req) {
     const body = JSON.stringify(Object.assign({ database: "DEForge", tx: "rollback" }, req));
     const res = await rawFetch("/exec", { method: "POST", headers: { "Content-Type": "application/json" }, body }, ((req.timeout || 60) + 15) * 1000);
-    return res.json();
+    const out = await res.json();
+    if (out && out.error && /timeout expired/i.test(out.error.message || "")) {
+      out.error.timeout = true;
+      out.error.message = "The script ran longer than " + (req.timeout || 60) + " seconds and was stopped. Either it does far too much work (a join without the right ON condition, a CTE that is calculated again and again, an endless WHILE), or it waits for a lock: an open transaction in SSMS blocks other sessions until you run COMMIT or ROLLBACK there.";
+    }
+    return out;
   };
   bridge.permissionState = async function () {
     try { const p = await navigator.permissions.query({ name: "loopback-network" }); return p.state; } catch (e) { return "unknown"; }
@@ -270,6 +275,7 @@
       batches: [
         "IF DB_ID('DEForge') IS NOT NULL BEGIN ALTER DATABASE DEForge SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE DEForge; END",
         "CREATE DATABASE DEForge;",
+        "ALTER DATABASE DEForge SET AUTO_CLOSE OFF;",      // SQL Server Express would otherwise close and reopen it between tasks
       ],
     });
     if (!r.ok) throw new Error("Could not create the database: " + r.error.message);

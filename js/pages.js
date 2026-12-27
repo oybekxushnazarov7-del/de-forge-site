@@ -84,6 +84,7 @@
         const want = (await DF.fetchJson("content/schema.json")).version;
         const cur = await DF.sql.seedVersion();
         if (cur.version === want) {
+          try { await DF.bridge.exec({ database: "master", tx: "auto", timeout: 10, sql: "ALTER DATABASE DEForge SET AUTO_CLOSE OFF;" }); } catch (e) { /* only a speed setting */ }
           const r = await DF.bridge.exec({ sql: "SELECT (SELECT COUNT(*) FROM core.customers) AS customers, (SELECT COUNT(*) FROM market.orders) AS orders;" });
           const row = r.ok ? DF.sql.lastSet(r).rows[0] : null;
           set("db", "ok", "DEForge is built (data version " + want + ")" + (row ? ": " + row[0] + " customers, " + row[1] + " orders." : "."), h("button", { class: "btn ghost small", onclick: () => buildDb(true) }, "Rebuild from scratch"));
@@ -128,7 +129,7 @@
       for (const t of tasks) {
         n++;
         head.textContent = "Verifying " + n + " of " + tasks.length + ": " + t.id;
-        let ok = false, note = "";
+        let ok = false, note = "", server = "", retried = false;
         const t0 = Date.now();
         try {
           if (t.type === "python") {
@@ -136,14 +137,16 @@
             ok = r.passed;
             if (!ok) note = r.error || r.tests.filter((x) => !x.ok).map((x) => x.name + ": " + x.message).join(" | ");
           } else {
-            const r = await DF.sql.check(t, t.solution);
+            let r = await DF.sql.check(t, t.solution);
+            if (!r.passed && r.error && r.error.timeout) { retried = true; r = await DF.sql.check(t, t.solution); }
             ok = r.passed;
+            if (r.mine) server = (r.mine.ms || 0) + " + " + ((r.ref && r.ref.ms) || 0);
             if (!ok) note = r.error ? (r.error.number ? "[" + r.error.number + "] " : "") + r.error.message : r.cmp.problems.join(" ");
             else if (!(t.check && t.check.allowEmpty) && r.refSet.rows.length === 0) { ok = false; note = "The reference solution returned no rows."; }
           }
         } catch (e) { note = DF.bridge.explain(e); if (e.bridgeDown) { fails.push(t.id + ": " + note); table.appendChild(h("div", { class: "vrow bad" }, t.id, h("span", null, note))); break; } }
         const ms = Date.now() - t0;
-        lines.push((ok ? "PASS " : "FAIL ") + t.id + " (" + ms + " ms)" + (ok ? "" : "  " + note.replace(/\s+/g, " ")));
+        lines.push((ok ? "PASS " : "FAIL ") + t.id + " (" + ms + " ms" + (server && ms > 3000 ? ", server " + server : "") + (retried ? ", second try" : "") + ")" + (ok ? "" : "  " + note.replace(/\s+/g, " ")));
         if (!ok) { fails.push(t.id); table.appendChild(h("div", { class: "vrow bad" }, h("b", null, t.id + " " + t.title), h("pre", { class: "err" }, note))); }
       }
       const info = DF.bridge.info || {};

@@ -45,10 +45,10 @@
      "hints": [
       "`SELECT ... INTO #june FROM ...` creates the table from the result.",
       "Separate the two statements with a semicolon.",
-      "The overall average is a scalar subquery: `(SELECT AVG(total) FROM #june)`."
+      "SQL Server does not allow a subquery inside `SUM(...)` (error 130). Put the overall average next to every row: `CROSS JOIN (SELECT AVG(total) AS avg_all FROM #june) AS a`, or save it in a variable first."
      ],
-     "solution": "SELECT o.order_id, o.customer_id, o.status,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\nINTO #june\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nWHERE o.order_date >= '20260601'\n  AND o.order_date <  '20260701'\nGROUP BY o.order_id, o.customer_id, o.status;\n\nSELECT status,\n       COUNT(*) AS orders,\n       CAST(ROUND(AVG(total), 0) AS DECIMAL(18,0)) AS avg_total,\n       SUM(CASE WHEN total > (SELECT AVG(total) FROM #june) THEN 1 ELSE 0 END) AS above_avg\nFROM #june\nGROUP BY status\nORDER BY status;",
-     "explain": "The join runs once; the second query reads the small stored result twice. A temp table also has statistics, so the optimizer knows how many rows to expect. That is the difference from a CTE, which is only a name for the query text.",
+     "solution": "SELECT o.order_id, o.customer_id, o.status,\n       SUM(oi.quantity * oi.unit_price * (100 - oi.discount_pct) / 100) AS total\nINTO #june\nFROM market.orders AS o\nJOIN market.order_items AS oi ON oi.order_id = o.order_id\nWHERE o.order_date >= '20260601'\n  AND o.order_date <  '20260701'\nGROUP BY o.order_id, o.customer_id, o.status;\n\nSELECT j.status,\n       COUNT(*) AS orders,\n       CAST(ROUND(AVG(j.total), 0) AS DECIMAL(18,0)) AS avg_total,\n       SUM(CASE WHEN j.total > a.avg_all THEN 1 ELSE 0 END) AS above_avg\nFROM #june AS j\nCROSS JOIN (SELECT AVG(total) AS avg_all FROM #june) AS a\nGROUP BY j.status\nORDER BY j.status;",
+     "explain": "The join runs once; the second query reads the small stored result twice. A temp table also has statistics, so the optimizer knows how many rows to expect. That is the difference from a CTE, which is only a name for the query text. The overall average has one row, so the CROSS JOIN just puts it next to every order. Writing the subquery directly inside `SUM(...)` fails with error 130: SQL Server does not allow a subquery inside an aggregate.",
      "pg": "`CREATE TEMP TABLE june AS SELECT ...`",
      "check": {
       "kind": "result",
